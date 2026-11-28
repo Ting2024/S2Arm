@@ -115,6 +115,7 @@ extension LauncherView {
         let reachable = game.location.state != "offline" && game.location.state != "missing"
         if game.playable && reachable {
             Button { model.play(game, uiLanguage: uiLanguage) } label: { Label(loc.t("library.play"), systemImage: "play.fill") }
+                .disabled(!model.canPlay(game.id))
         }
         Button { model.exportFor = game.id } label: { Label(loc.t("s2arm.export.action"), systemImage: "shippingbox") }.disabled(!reachable)
         Button { displayFor = game.id } label: { Label(txt("library.menu.launchSettings"), systemImage: "gearshape") }.disabled(!reachable)
@@ -142,7 +143,11 @@ extension LauncherView {
 
     /// 卡片和大图上的可用状态。设备签名的到期时间在设备操作区显示。
     func statusLine(_ game: GameSummary) -> (text: String, color: Color) {
-        if model.playHolds(game.id) { return (loc.t("s2arm.library.running"), LauncherPalette.building) }   // 「运行中」按游戏槽判
+        let activeCount = model.playJobs(for: game.id).count
+        if activeCount > 0 {
+            let text = activeCount > 1 ? "\(loc.t("s2arm.library.running")) ×\(activeCount)" : loc.t("s2arm.library.running")
+            return (text, LauncherPalette.building)
+        }   // 「运行中」按游戏槽判
         if model.queuedDeletes[game.id] != nil { return (loc.t("s2arm.notice.delete.queued"), LauncherPalette.building) }   // 出包时点了删：等出完就删
         if model.mainJobs.contains(where: { $0.gameID == game.id }) { return (loc.t("s2arm.job.running"), LauncherPalette.building) }   // 主槽或按款作业槽在动它
         if model.exportQueue.contains(where: { $0.game.id == game.id }) { return (txt("export.status.queued"), LauncherPalette.building) }

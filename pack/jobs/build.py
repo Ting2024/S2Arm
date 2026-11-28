@@ -373,118 +373,176 @@ def addr_short_watch(c):
     return watch
 
 
+def _isolate_secondary(c, game_id, env):
+    """同游戏不同用户并发副窗口：新建空 saves（由 SaveFolder 从各自 SaveData-<用户> 导入/写回），隔离 docs / shader-cache / playtime，剥离 S2A_LOCAL_PLAYERS。"""
+    base = layout.job_tmp(c, game_id, c.task) / "multi"
+    make_dirs(base)
+    def mirror(src, dst):
+        if src.exists():
+            clone_tree(c, src, dst)
+        else:
+            make_dirs(dst)
+    saves = base / "saves"
+    make_dirs(saves)
+    docs = base / "docs"
+    cache = base / "shader-cache"
+    mirror(Path(env["S2A_DOCS"]), docs)
+    mirror(Path(env["NXGAL_SHADER_CACHE_DIR"]).parent, cache)
+    for sub in ("shaders", "pso", "macros"):
+        make_dirs(cache / sub)
+    env.pop("S2A_LOCAL_PLAYERS", None)
+    env.update(
+        S2A_RYU_DATA=str(saves),
+        S2A_DOCS=str(docs),
+        S2A_PLAYTIME=str(base / "playtime.json"),
+        NXGAL_SHADER_CACHE_DIR=str(cache / "shaders"),
+        NXGAL_PSO_DEV_DIR=str(cache / "pso"),
+        S2A_MACRO_DUMP=str(cache / "macros"),
+    )
+
+
 def launch(c):
     import sgrade
     # 执行锁读写化（11-19）：起局整局只拿执行锁的共享模式——别的游戏照样能起、能出包；清理 / 删除 / 搬家等全库动作（独占）照旧等这局结束。
-    #   这一款由按款锁挡：同一款的出包（produce_locks）、S 级升级、再起一局都要等这局结束
-    with c.lock("execution", shared=True), c.idle(sgrade.game_lock(c.r.get("gameId") or "")) as free:
+    #   这一款也只拿按款锁的共享模式：同款不同用户可并行；同款同用户按 play-session-<gid>-<player> 互斥；同款出包 / S 级升级拿独占，互斥不变
+    with c.lock("execution", shared=True), c.idle(sgrade.game_lock(c.r.get("gameId") or ""), shared=True) as free:
         if not free:
             import filelock
             holder = filelock.read_holder(c.library / ("." + sgrade.game_lock(c.r.get("gameId") or "") + ".lock"))
-            if holder.get("operation") in ("launch", "build", "ipa"):   # 拿着这款锁的是起局 / 出包：同原先排执行锁到上限后的说法
+            if holder.get("operation") in ("launch", "build", "ipa"):   # 拿着这款锁的是独占任务（出包等）：同原先排执行锁到上限后的说法
                 from errors import library_lock_failure
                 raise library_lock_failure(holder, "另一个任务正在使用游戏库，请稍后重试。", f"这款的按款锁被占：{holder}")  # 非玩家句
             # 这款正在升级 S 级优化（sgrade.upgrade_game 拿着这款的锁）：只挡这一款，升级做完自动解除
             raise Failure("这款游戏正在升级 S 级优化，升级完成后就能开始。", code="sgrade_upgrading")
         game = c.game()
-        from saves import recover
-        recover(c, game, override=c.r.get("overrideRecovery") is True)   # 回退失败：玩家单独确认「仍要启动」才放行（同 iPhone，审计 18:00 P0-3）
-        runtime = layout.image_mac(c, game["id"], create=False)
-        # 起局前不再自动补 S 级优化 / 按新改写器重改写（11-17 维护者：「改成不自动运行，玩家手动点击 S 级优化再升级」，sgrade.upgrade_game）
-        from rewrite_refresh import kept_nros_mac
-        kept_nros_mac(c, game["id"], runtime)   # 运行时留下、还没补进的 NRO（#8be819）：上次收局没补成的这里再补
-        c.begin("验证运行文件")   # 阶段名是前端固定的机读名（PlaySessionView.stages），这一段现在只读清单、不核文件
-        # 起局前不核任何运行文件（11-19 维护者：「能不能去掉检验……动了启动失败就行了」）：原先这里核主程序 / 程序描述在不在、大小对不对，
-        #   再给内存配置表算一次摘要；坏了照样起（11-17 起不拒），这一步只剩花时间。真读到坏的，游戏非正常退出后 missing_after_crash 再核一遍、说清缺什么
-        doubts = ["请求里带着已停用的旧内存布局设置（vammLayout）"] if "vammLayout" in c.r else []
-        manifest = runtime_manifest(runtime)
-        for doubt in doubts:
-            print("[起局] 照常起局：" + doubt, file=sys.stderr, flush=True)  # 非玩家句
-            c.diagnostic(f"{doubt}，先照常启动；起不来的话重新出一次 Mac 版。", code="runtime_invalid", severity="warning")
-        doubt_note = ("\n" + f"起局前已知：{'；'.join(doubts)}") if doubts else ""
-        if manifest.get("gameId") != game["id"]:
-            raise Failure("运行资源与所选游戏不匹配。", code="runtime_invalid")
-        if manifest.get("memoryRequirementsVersion") != 2:
-            raise Failure("这款游戏需要重新打包，完成后即可启动。", code="runtime_invalid")
-        host, trial = host_update.choose(c, game["id"], runtime, manifest)   # 公共宿主：兼容就换上本版的（这局是试玩），否则用原来的
-        executable = host_update.host_exe(c, host)
-        if not os.access(executable, os.X_OK):
-            raise Failure("S2Arm Mac 宿主不可执行。", code="permission_denied")
-        input_ok = True
-        if c.r.get("launchInputConfig") is not None:
-            supported, _ = toolchain.input_interface(c, executable)
-            if not supported:   # 宿主认不得键位映射：这局用默认键位照常起（v0.3.1），重新打包后映射才生效
-                print("[起局] 这款的宿主不认键位映射，这局用默认键位（重新打包后映射生效）", file=sys.stderr, flush=True)
-                c.diagnostic("这款游戏的运行包认不得自定义键位，这次先用默认键位；重新打包这款后自定义键位就会生效。", code="runtime_invalid", severity="warning")
-                input_ok = False
-        env = runtime_env(c, game, runtime, input_ok=input_ok)
-        from saves import claim_seed, finish_seed
-        seed = claim_seed(c, game["id"])
-        if seed:
-            env["S2A_SAVE_DIR"] = str(seed)   # 玩家导入过存档、这是第一次启动：运行时建好存档再灌入
-        import cheats   # 上次崩溃自动关掉的：启动器换了版本就重开一次（多半已修），要在算启动开关之前
-        back = cheats.restore_after_update(c, game)
-        if back:
-            c.diagnostic("上次游戏崩溃时自动关掉的设置，新版 S2Arm 已重新打开：" + "、".join("帧率" if t == "fps" else "满屏" if t == "fs" else k.split("/", 1)[-1] for t, k in back) + "。", code="crash_restored", severity="warning")
-        env.update(community.launch_env(c, game["id"], existing=env))   # 宽屏 / 60 帧宿主开关（社区资源面板，10-27）：关掉的才设，下次启动生效
-        # 宿主菜单栏「切换游戏」（macos/front_mac.m）：收尾前在这里留标记，结果带 returnToLibrary，启动器回到游戏库。先删上一局残留
-        marker = c.private / "runtime-return" / (c.task + ".flag")
-        make_dirs(marker.parent)
-        marker.unlink(missing_ok=True)
-        env["S2A_RETURN_MARKER"] = str(marker)
-        back = False
-        try:
-            c.begin("游戏运行中", key="game_running")
-            log = c.logs / (c.task + "-game.log")
-            started, wall = time.monotonic(), time.time()
-            try:
-                import onerom   # 一款一份资源（0.6.0）：游戏跑过加载期后在后台把 Mac 运行版本合并到 iPhone 那份 game.img（玩家不等，退出就停、下次接着）
-                onerom.during(c, game["id"], lambda: c.run([executable, runtime], log, env, cwd=c.library / "temp" / game["id"], on_line=addr_short_watch(c)))
-            except Failure as f:
-                if trial:   # 新宿主试玩：TRIAL_OK_SECONDS 内异常退出 = 不认这款，下次退回原来的；玩过这么久才崩不怪宿主
-                    host_update.settle(c, game["id"], host, ok=time.monotonic() - started >= host_update.TRIAL_OK_SECONDS)
-                if f.code == "tool_exit":   # 开局就崩：记下（带本局日志），下次开始前若有上一份存档就问玩家要不要回去（save_previous）
-                    import save_previous
-                    save_previous.note_launch(c, game["id"], time.monotonic() - started < save_previous.EARLY_SECONDS)
-                if f.code == "tool_exit" and heap_learned_now(env, game["id"], wall):   # 这一局普通堆不够、已记下要的堆（runtime svc_mem.c heap_need）：下一局按它给，不是崩溃、不关金手指
-                    raise Failure("这款需要更多内存：已经记下要多少，再点一次开始就能进。", code="game_heap_learned", internal=str(f)) from None
-                if f.code == "tool_exit":   # 游戏进程自己非 0 退出（多为崩溃，139 = 段错误）：给启动页一个说人话的码，原文与退出码随错误摘要带走
-                    import cheats   # 开着金手指 / 补丁时退出：当场关掉、记下，下次开始时启动器通知关了哪几条（11-13 维护者改定：不问，cheats.note_crash）
-                    cheats.note_crash(c, game, env.get("S2A_DOCS"))   # 带文档根：读运行时写的崩溃落点（宿主自己崩第一次不关）
-                    broken = missing_after_crash(c, runtime, manifest)
-                    if broken:   # 起局前没逐个核（v0.3.1）：退出后再核，运行文件缺 / 坏了就直说，别让玩家以为是游戏崩了
-                        raise Failure(f"这款游戏的 Mac 运行文件缺了或坏了（例：{broken}），游戏读到它时退出了。重新出一次 Mac 版就能修好；存档不受影响。" + doubt_note,
-                                      code="runtime_invalid", internal=str(f)) from None
-                    if getattr(c, "last_rc", None) == 86:   # 游戏卡住后被停下（显卡挂死安全停 graphics/nvn/host_adapt.m s2a_gpu_safe_stop、gal_core.m 命令缓冲出错、卡住暂停时玩家选退出 macos/front_mac.m），不是玩完（#1257、#1378）
-                        raise Failure("游戏卡住了，S2Arm 把这局安全停下了。" + doubt_note, code="game_gpu_stopped", internal=str(f)) from None
-                    raise Failure(f"游戏运行中意外退出了（退出码 {getattr(c, 'last_rc', '?')}）。" + doubt_note, code="game_crashed", internal=str(f)) from None
-                raise
-            if trial:
-                host_update.settle(c, game["id"], host, ok=True)
-            import save_previous
-            save_previous.note_launch(c, game["id"], False)   # 好好收局：清掉上次「开局就崩」的记号
-            import cheats   # 好好收局：记下这时开着的，下次崩了只关比这多开的（cheats.narrow）
-            cheats.note_good(c, game)
-            back = marker.exists()
-        finally:
+        from saves import requested_player
+        player = requested_player(c.r)
+        player_key = player["user"] if (player and player.get("user") not in ("", None)) else "first"
+        with contextlib.ExitStack() as play_locks:
+            session_lock = f"play-session-{game['id'].lower()}-{player_key}"
+            if not play_locks.enter_context(c.idle(session_lock)):
+                import filelock
+                from errors import library_lock_failure
+                holder = filelock.read_holder(c.library / ("." + session_lock + ".lock"))
+                raise library_lock_failure(holder, "同一游戏和用户已有一局在运行，请先停止。", f"同款同用户已在运行：{holder}")
+            has_primary = play_locks.enter_context(c.idle("play-primary-" + game["id"]))
+            if has_primary:
+                with c.idle("play-active-" + game["id"]) as sole:
+                    primary = sole
+            else:
+                primary = False
+            play_locks.enter_context(c.lock("play-active-" + game["id"], shared=True))
+            if primary:
+                from saves import recover
+                recover(c, game, override=c.r.get("overrideRecovery") is True)   # 回退失败：玩家单独确认「仍要启动」才放行（同 iPhone，审计 18:00 P0-3）
+            runtime = layout.image_mac(c, game["id"], create=False)
+            if primary:
+                # 起局前不再自动补 S 级优化 / 按新改写器重改写（11-17 维护者：「改成不自动运行，玩家手动点击 S 级优化再升级」，sgrade.upgrade_game）
+                from rewrite_refresh import kept_nros_mac
+                kept_nros_mac(c, game["id"], runtime)   # 运行时留下、还没补进的 NRO（#8be819）：上次收局没补成的这里再补
+            c.begin("验证运行文件")   # 阶段名是前端固定的机读名（PlaySessionView.stages），这一段现在只读清单、不核文件
+            # 起局前不核任何运行文件（11-19 维护者：「能不能去掉检验……动了启动失败就行了」）：原先这里核主程序 / 程序描述在不在、大小对不对，
+            #   再给内存配置表算一次摘要；坏了照样起（11-17 起不拒），这一步只剩花时间。真读到坏的，游戏非正常退出后 missing_after_crash 再核一遍、说清缺什么
+            doubts = ["请求里带着已停用的旧内存布局设置（vammLayout）"] if "vammLayout" in c.r else []
+            manifest = runtime_manifest(runtime)
+            for doubt in doubts:
+                print("[起局] 照常起局：" + doubt, file=sys.stderr, flush=True)  # 非玩家句
+                c.diagnostic(f"{doubt}，先照常启动；起不来的话重新出一次 Mac 版。", code="runtime_invalid", severity="warning")
+            doubt_note = ("\n" + f"起局前已知：{'；'.join(doubts)}") if doubts else ""
+            if manifest.get("gameId") != game["id"]:
+                raise Failure("运行资源与所选游戏不匹配。", code="runtime_invalid")
+            if manifest.get("memoryRequirementsVersion") != 2:
+                raise Failure("这款游戏需要重新打包，完成后即可启动。", code="runtime_invalid")
+            host, trial = host_update.choose(c, game["id"], runtime, manifest)   # 公共宿主：兼容就换上本版的（这局是试玩），否则用原来的
+            executable = host_update.host_exe(c, host)
+            if not os.access(executable, os.X_OK):
+                raise Failure("S2Arm Mac 宿主不可执行。", code="permission_denied")
+            input_ok = True
+            if c.r.get("launchInputConfig") is not None:
+                supported, _ = toolchain.input_interface(c, executable)
+                if not supported:   # 宿主认不得键位映射：这局用默认键位照常起（v0.3.1），重新打包后映射才生效
+                    print("[起局] 这款的宿主不认键位映射，这局用默认键位（重新打包后映射生效）", file=sys.stderr, flush=True)
+                    c.diagnostic("这款游戏的运行包认不得自定义键位，这次先用默认键位；重新打包这款后自定义键位就会生效。", code="runtime_invalid", severity="warning")
+                    input_ok = False
+            env = runtime_env(c, game, runtime, input_ok=input_ok)
+            if not primary:
+                _isolate_secondary(c, game["id"], env)
+            seed = None
+            if primary:
+                from saves import claim_seed, finish_seed
+                seed = claim_seed(c, game["id"])
+                if seed:
+                    env["S2A_SAVE_DIR"] = str(seed)   # 玩家导入过存档、这是第一次启动：运行时建好存档再灌入
+                import cheats   # 上次崩溃自动关掉的：启动器换了版本就重开一次（多半已修），要在算启动开关之前
+                back = cheats.restore_after_update(c, game)
+                if back:
+                    c.diagnostic("上次游戏崩溃时自动关掉的设置，新版 S2Arm 已重新打开：" + "、".join("帧率" if t == "fps" else "满屏" if t == "fs" else k.split("/", 1)[-1] for t, k in back) + "。", code="crash_restored", severity="warning")
+            env.update(community.launch_env(c, game["id"], existing=env))   # 宽屏 / 60 帧宿主开关（社区资源面板，10-27）：关掉的才设，下次启动生效
+            # 宿主菜单栏「切换游戏」（macos/front_mac.m）：收尾前在这里留标记，结果带 returnToLibrary，启动器回到游戏库。先删上一局残留
+            marker = c.private / "runtime-return" / (c.task + ".flag")
+            make_dirs(marker.parent)
             marker.unlink(missing_ok=True)
-            host_update.forget_registrations(app=Path(executable).parents[2])   # 系统起宿主时把它登记成 App、启动台多出「S2ArmGame」：每局结束注销（#1126）；不是真 App 包不碰
-            if seed:
-                finish_seed(c, game["id"], log)
-            collect_pipeline_seed(c, game["id"], env["S2A_DOCS"])
-            if keep_runtime_nros(c, game["id"], Path(env["S2A_DOCS"]) / "wire" / game["id"].upper() / "nro"):
-                kept_nros_mac(c, game["id"], runtime)   # 收局就补上（#8be819），玩家再点开始就能玩，不用判断要重出什么
-            import cheats   # 停帧救场：局内画面停住时帧率补丁已被运行时关掉、留了标记 → 这款「帧率」写关，下次开始时通知（正常退出 / 崩溃都要读）
-            cheats.note_stall(c, game, env["S2A_DOCS"])
-            cheats.note_widen(c, game, env["S2A_DOCS"])   # 我方通用满屏自检退回：满屏写关、下次开始时通知
-            # Context.run waits for the host, including failure/cancellation.
-            # Do not accumulate per-run snapshots after the process exits.
-            if env.get("S2A_INPUT_CONFIG"):
-                path = contained(c.private / "runtime-input", Path(env["S2A_INPUT_CONFIG"]))
+            env["S2A_RETURN_MARKER"] = str(marker)
+            back = False
+            try:
+                c.begin("游戏运行中", key="game_running")
+                log = c.logs / (c.task + "-game.log")
+                started, wall = time.monotonic(), time.time()
+                run_host = lambda: c.run([executable, runtime], log, env, cwd=Path(env["S2A_DOCS"]), on_line=addr_short_watch(c))
                 try:
-                    path.unlink(missing_ok=True)
-                except OSError:
-                    c.emit("message", "本局映射快照清理失败，请检查应用数据目录权限。")
+                    if primary:
+                        import onerom   # 一款一份资源（0.6.0）：游戏跑过加载期后在后台把 Mac 运行版本合并到 iPhone 那份 game.img（玩家不等，退出就停、下次接着）
+                        onerom.during(c, game["id"], run_host)
+                    else:
+                        run_host()
+                except Failure as f:
+                    if primary and trial:   # 新宿主试玩：TRIAL_OK_SECONDS 内异常退出 = 不认这款，下次退回原来的；玩过这么久才崩不怪宿主
+                        host_update.settle(c, game["id"], host, ok=time.monotonic() - started >= host_update.TRIAL_OK_SECONDS)
+                    if primary and f.code == "tool_exit":   # 开局就崩：记下（带本局日志），下次开始前若有上一份存档就问玩家要不要回去（save_previous）
+                        import save_previous
+                        save_previous.note_launch(c, game["id"], time.monotonic() - started < save_previous.EARLY_SECONDS)
+                    if f.code == "tool_exit" and heap_learned_now(env, game["id"], wall):   # 这一局普通堆不够、已记下要的堆（runtime svc_mem.c heap_need）：下一局按它给，不是崩溃、不关金手指
+                        raise Failure("这款需要更多内存：已经记下要多少，再点一次开始就能进。", code="game_heap_learned", internal=str(f)) from None
+                    if f.code == "tool_exit":   # 游戏进程自己非 0 退出（多为崩溃，139 = 段错误）：给启动页一个说人话的码，原文与退出码随错误摘要带走
+                        if primary:
+                            import cheats   # 开着金手指 / 补丁时退出：当场关掉、记下，下次开始时启动器通知关了哪几条（11-13 维护者改定：不问，cheats.note_crash）
+                            cheats.note_crash(c, game, env.get("S2A_DOCS"))   # 带文档根：读运行时写的崩溃落点（宿主自己崩第一次不关）
+                        broken = missing_after_crash(c, runtime, manifest)
+                        if broken:   # 起局前没逐个核（v0.3.1）：退出后再核，运行文件缺 / 坏了就直说，别让玩家以为是游戏崩了
+                            raise Failure(f"这款游戏的 Mac 运行文件缺了或坏了（例：{broken}），游戏读到它时退出了。重新出一次 Mac 版就能修好；存档不受影响。" + doubt_note,
+                                          code="runtime_invalid", internal=str(f)) from None
+                        if getattr(c, "last_rc", None) == 86:   # 游戏卡住后被停下（显卡挂死安全停 graphics/nvn/host_adapt.m s2a_gpu_safe_stop、gal_core.m 命令缓冲出错、卡住暂停时玩家选退出 macos/front_mac.m），不是玩完（#1257、#1378）
+                            raise Failure("游戏卡住了，S2Arm 把这局安全停下了。" + doubt_note, code="game_gpu_stopped", internal=str(f)) from None
+                        raise Failure(f"游戏运行中意外退出了（退出码 {getattr(c, 'last_rc', '?')}）。" + doubt_note, code="game_crashed", internal=str(f)) from None
+                    raise
+                if primary:
+                    if trial:
+                        host_update.settle(c, game["id"], host, ok=True)
+                    import save_previous
+                    save_previous.note_launch(c, game["id"], False)   # 好好收局：清掉上次「开局就崩」的记号
+                    import cheats   # 好好收局：记下这时开着的，下次崩了只关比这多开的（cheats.narrow）
+                    cheats.note_good(c, game)
+                back = marker.exists()
+            finally:
+                marker.unlink(missing_ok=True)
+                if primary:
+                    host_update.forget_registrations(app=Path(executable).parents[2])   # 系统起宿主时把它登记成 App、启动台多出「S2ArmGame」：每局结束注销（#1126）；不是真 App 包不碰
+                    if seed:
+                        finish_seed(c, game["id"], log)
+                    collect_pipeline_seed(c, game["id"], env["S2A_DOCS"])
+                    if keep_runtime_nros(c, game["id"], Path(env["S2A_DOCS"]) / "wire" / game["id"].upper() / "nro"):
+                        kept_nros_mac(c, game["id"], runtime)   # 收局就补上（#8be819），玩家再点开始就能玩，不用判断要重出什么
+                    import cheats   # 停帧救场：局内画面停住时帧率补丁已被运行时关掉、留了标记 → 这款「帧率」写关，下次开始时通知（正常退出 / 崩溃都要读）
+                    cheats.note_stall(c, game, env["S2A_DOCS"])
+                    cheats.note_widen(c, game, env["S2A_DOCS"])   # 我方通用满屏自检退回：满屏写关、下次开始时通知
+                # Context.run waits for the host, including failure/cancellation.
+                # Do not accumulate per-run snapshots after the process exits.
+                if env.get("S2A_INPUT_CONFIG"):
+                    path = contained(c.private / "runtime-input", Path(env["S2A_INPUT_CONFIG"]))
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        c.emit("message", "本局映射快照清理失败，请检查应用数据目录权限。")
         return {"gameId": game["id"], "returnToLibrary": True} if back else {"gameId": game["id"]}
 
 

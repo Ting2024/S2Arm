@@ -14,6 +14,7 @@ struct PlaySessionView: View {
     @ObservedObject var covers: CoverCache
     @EnvironmentObject var loc: Localizer
     let session: JobSession
+    var playID: UUID? = nil
     let uiLanguage: String
 
     private var game: GameSummary? { model.games.first { $0.id == session.gameID } }
@@ -154,7 +155,10 @@ struct PlaySessionView: View {
         HStack(spacing: 14) {
             Spacer(minLength: 0)
             if finished == nil {
-                Button { model.stopPlay() } label: { Label(loc.t("s2arm.play.stop"), systemImage: "stop.fill") }
+                Button { model.goToLibrary() } label: { Label(loc.t("s2arm.play.back"), systemImage: "chevron.left") }
+                    .controllerButtonStyle(LauncherSecondaryButtonStyle())
+                    .controllerID("play.background")
+                Button { model.stopPlay(playID) } label: { Label(loc.t("s2arm.play.stop"), systemImage: "stop.fill") }
                     .controllerButtonStyle(LauncherPrimaryButtonStyle(prominent: true)).disabled(session.phase == .stopping)
                     .keyboardShortcut(".", modifiers: .command).controllerID("play.stop").controllerShortcut(.rightTrigger)
             } else {

@@ -202,8 +202,39 @@ public final class S2ArmLauncherModel: ObservableObject {
     @Published var addrShortNoticed = false
     /// 这一局的界面语言（共享文案取词用；开局时记下）
     var playLanguage = "en"
-    @Published var playSession: JobSession? {
-        didSet { if playSession?.started != oldValue?.started { playHidden = false } }
+    struct PlayJob: Identifiable, Equatable { let id: UUID; let playerID: String; let playerName: String?; var session: JobSession }
+    @Published private(set) var currentPlayerID: String = S2ArmLauncherModel.currentPlayerKey()
+    @Published private(set) var playJobs: [PlayJob] = []
+    @Published var activePlayID: UUID?
+    var activePlayJob: PlayJob? {
+        if let activePlayID, let found = playJobs.first(where: { $0.id == activePlayID }) { return found }
+        return playJobs.first
+    }
+    var playSession: JobSession? {
+        get { activePlayJob?.session }
+        set {
+            let oldStarted = activePlayJob?.session.started
+            if let newValue {
+                if let id = activePlayID, let i = playJobs.firstIndex(where: { $0.id == id }) {
+                    playJobs[i].session = newValue
+                } else if let i = playJobs.indices.first {
+                    playJobs[i].session = newValue
+                    activePlayID = playJobs[i].id
+                } else {
+                    let job = PlayJob(id: UUID(), playerID: currentPlayerID, playerName: Self.launchPlayer()?.name, session: newValue)
+                    playJobs.append(job)
+                    activePlayID = job.id
+                }
+                if newValue.started != oldStarted { playHidden = false }
+            } else {
+                if let id = activePlayID, let i = playJobs.firstIndex(where: { $0.id == id }) {
+                    playJobs.remove(at: i)
+                } else if !playJobs.isEmpty {
+                    playJobs.removeFirst()
+                }
+                activePlayID = nil
+            }
+        }
     }
     /// 一局的页面收起了（回游戏库 / 去看别的作业页；顶栏留入口）
     @Published var playHidden = false
@@ -477,13 +508,13 @@ public final class S2ArmLauncherModel: ObservableObject {
     let controller: NS2LauncherController
     let xboxGipSocketURL: URL
     private var xboxGipRelayStarted = false
-    /// 游戏槽那一局（provider.run 起的，停局走 provider.control）
-    private var running: RunningGame?
+    /// 游戏槽各局（provider.run 起的，按 PlayJob.id 各自控制与停止）
+    private var playRuns: [UUID: RunningGame] = [:]
     /// iCloud 存档同步进行中（开局前 / 退出后）：不重复开局
     @Published var cloudSyncing = false
     private var work: Task<Void, Never>?
     private var phoneWork: Task<Void, Never>?
-    private var playWork: Task<Void, Never>?
+    private var playTasks: [UUID: Task<Void, Never>] = [:]
     private var refreshWaiters: [() -> Void] = []
     /// 正在列时又要刷新（导入完、出包完、切回窗口……）：记一笔，这一轮列完再补列一次；这期间挂的回调归补的那一轮（剃刀 M8：原先直接丢掉，
     /// 刚导入的游戏要等下一次别的刷新才出现）。nil = 没有要补的
@@ -492,7 +523,9 @@ public final class S2ArmLauncherModel: ObservableObject {
     /// 启动后的后台循环（自动拉回 / 首启准备 / Apple TV 备份 / Mac S 级）是否已开：按「第一次读库成功」开，不跟 startup 那一次读绑死——
     ///   那一次读失败（首次使用还没选游戏库、外置游戏库没挂上）时原先整个启动器开着期间都不开（11-16 第 3 份候选 Mac 整链：等 6 分钟一单 phoneKeptPull 都没发）
     private(set) var startupLoopsStarted = false
-    private var controllerGameStarted = false
+    private var playGameStartedIDs: Set<UUID> = []
+    private var playAddrShortNoticed: Set<UUID> = []
+    private var playLanguages: [UUID: String] = [:]
     /// 导入后排着等准备的游戏（同旧启动器：放进来就自动准备，维护者 10-23 不让玩家选）。
     private static let logLimit = 200
 
@@ -556,14 +589,22 @@ public final class S2ArmLauncherModel: ObservableObject {
     }
     /// 手机槽有作业在跑
     var phoneBusy: Bool { if let phoneSession, case .finished = phoneSession.phase { return false }; return phoneSession != nil }
-    /// 游戏槽有一局在跑（开局到退出，含正在停）
-    var playBusy: Bool { if let playSession, case .finished = playSession.phase { return false }; return playSession != nil }
-    /// 一局的页面盖在最上面（有一局的会话、没收起）：主槽 / 手机槽的作业页被它压着
-    var playVisible: Bool { playSession != nil && !playHidden }
+    /// 游戏槽正在运行的所有实例（开局到退出，含正在停）
+    var activePlayJobs: [PlayJob] { playJobs.filter { !isFinished($0.session) } }
+    func playJobs(for gameID: String) -> [PlayJob] { activePlayJobs.filter { $0.session.gameID == gameID } }
+    /// 游戏槽至少有一局在跑（开局到退出，含正在停）
+    var playBusy: Bool { !activePlayJobs.isEmpty }
+    /// 一局的页面盖在最上面（有展示的局会话、没收起）：主槽 / 手机槽的作业页被它压着
+    var playVisible: Bool { activePlayJob != nil && !playHidden }
     /// 忙的时候在等的那个作业（主槽优先，其次一局、手机作业）：置灰按钮的说明、控制口的忙回复说它
-    var busySession: JobSession? { mainJobs.first ?? (playBusy ? playSession : phoneBusy ? phoneSession : nil) }
-    /// 这款正在玩（游戏槽一局还没结束）
-    func playHolds(_ gameID: String?) -> Bool { guard let gameID, playBusy else { return false }; return playSession?.gameID == gameID }
+    var busySession: JobSession? { mainJobs.first ?? activePlayJobs.first?.session ?? (phoneBusy ? phoneSession : nil) }
+    /// 这款正在玩（游戏槽至少一局还没结束）
+    func playHolds(_ gameID: String?) -> Bool { guard let gameID else { return false }; return activePlayJobs.contains { $0.session.gameID == gameID } }
+    func playHolds(_ gameID: String?, playerID: String) -> Bool {
+        guard let gameID else { return false }
+        return activePlayJobs.contains { $0.session.gameID == gameID && $0.playerID == playerID }
+    }
+    func playHoldsCurrentPlayer(_ gameID: String?) -> Bool { playHolds(gameID, playerID: currentPlayerID) }
     /// 这款的启动设置（金手指 / mod / 补丁 / 设置项，作业层 communitySave、sgradeReenable）现在能不能改（#2191，维护者 11-16：互斥只在真有冲突时）。
     /// 那两个作业不拿锁、只写这款文件夹里的 cheats/、mods/、launch.json（全局设置 app.json 原子写），只和动这款文件的作业冲突：
     ///   主槽在动这一款——出包 / 准备读它的 cheats/、mods/、launch.json（patches.prepare → cheats.fetch / mods.code_index），删除 / 搬家 / 清缓存挪它的文件夹；
@@ -579,11 +620,11 @@ public final class S2ArmLauncherModel: ObservableObject {
     }
     /// 这款正被主槽或游戏槽占着（正在出包 / 删除 / 清缓存 / 玩…）：对它的手机作业要等那一单结束
     func mainHolds(_ gameID: String?) -> Bool { guard let gameID else { return false }; return mainJobs.contains { $0.gameID == gameID } || playHolds(gameID) }
-    /// 开局判据：能不能现在开始玩这款。游戏槽空着、不在同步 iCloud 存档；主槽在出别的款（出包 / 准备，执行锁共享）时照样能玩，
+    /// 开局判据：能不能现在开始玩这款（不同游戏可同时开；同游戏不同用户可多开；同游戏同用户互斥）。
     ///   在出这款、或在做全库独占动作（删除 / 清缓存 / 导入 / 放密钥 / 搬家 / 换游戏库 / 环境下载…）时不行（作业层排锁到上限后报忙）；
     ///   这款正在装到手机、排着队等出包、在正出的这批里还没出完，也不行（同一款不边玩边出包）
     func canPlay(_ gameID: String) -> Bool {
-        if playBusy || cloudSyncing { return false }
+        if cloudSyncing || playHoldsCurrentPlayer(gameID) { return false }
         if mainJobs.contains(where: { !(Self.packKinds.contains($0.kind) && $0.gameID != gameID) }) { return false }   // 按款作业槽（删除 / 搬家）同主槽：全库独占，不开局
         if phoneHolds(gameID) || exportQueue.contains(where: { $0.game.id == gameID }) { return false }
         return !(batchRunning && batchPendingIDs.contains(gameID))
@@ -1544,7 +1585,15 @@ public final class S2ArmLauncherModel: ObservableObject {
         if let relaySocket { controllerArguments["switch2ProRelaySocket"] = relaySocket }
         if xboxGipRelayStarted { controllerArguments["xboxGipRelaySocket"] = xboxGipSocketURL.path }
         // 本地玩家（#623）：顶栏选的玩家随 launch 请求给作业层（pack/jobs/build.py runtime_env → 服务层 S2A_PLAYER_USER / 这个玩家的 SaveData）；没建过玩家不带（旧行为）
-        if let player = Self.launchPlayer() {
+        syncCurrentPlayer()
+        let player = Self.launchPlayer()
+        let playerID = player?.serviceUser ?? "first"
+        let playerName = player.flatMap { $0.name.isEmpty ? nil : $0.name }
+        if playHolds(game.id, playerID: playerID) {
+            failAction("同一游戏和用户已有一局在运行，请先停止。", game: game.id)
+            return
+        }
+        if let player {
             controllerArguments["playerUser"] = player.serviceUser
             controllerArguments["playerName"] = player.name
             controllerArguments["playerFolder"] = player.folder
@@ -1552,15 +1601,21 @@ public final class S2ArmLauncherModel: ObservableObject {
         if let listJSON = Self.localPlayersJSON() {
             controllerArguments["localPlayers"] = listJSON
         }
-        controllerGameStarted = false
+        let playID = UUID()
+        if playJobs.isEmpty { addrShortNoticed = false }
+        playLanguages[playID] = uiLanguage ?? "en"
         do {
-            let sink = EventSink { [weak self] event in self?.ingest(event, slot: .game) }
-            running = try provider.run(InstalledGame(gameId: game.id, name: game.name),
+            let sink = EventSink { [weak self] event in self?.ingest(event, slot: .play(playID)) }
+            let run = try provider.run(InstalledGame(gameId: game.id, name: game.name),
                                        settings: S2ArmAppleAdapter.Settings(
                                         values: controllerArguments,
                                         uiLanguage: uiLanguage), events: sink)
-            playSession = JobSession(kind: .play, gameID: game.id, name: game.name)
+            playRuns[playID] = run
+            playJobs.append(PlayJob(id: playID, playerID: playerID, playerName: playerName, session: JobSession(kind: .play, gameID: game.id, name: game.name)))
+            activePlayID = playID
+            playHidden = false
         } catch {
+            playLanguages[playID] = nil
             failAction(error.localizedDescription, game: game.id)
         }
     }
@@ -1589,6 +1644,13 @@ public final class S2ArmLauncherModel: ObservableObject {
     /// 起局要带的玩家：没建过玩家 = nil（旧行为，作业层不设玩家）
     static func launchPlayer(_ defaults: UserDefaults = .standard) -> LocalPlayer? {
         defaults.object(forKey: LocalPlayers.listKey) == nil ? nil : playerStore(defaults: defaults).current
+    }
+    static func currentPlayerKey(_ defaults: UserDefaults = .standard) -> String {
+        launchPlayer(defaults)?.serviceUser ?? "first"
+    }
+    func syncCurrentPlayer(_ defaults: UserDefaults = .standard) {
+        let key = Self.currentPlayerKey(defaults)
+        if currentPlayerID != key { currentPlayerID = key }
     }
     /// 作业请求里的 player 字段（起局 pack/jobs/build.py、导入社区存档 saves.py 都按 saves.requested_player 校验）；没建过玩家 = nil
     static func playerRequest(_ defaults: UserDefaults = .standard) -> [String: String]? {
@@ -1939,16 +2001,24 @@ public final class S2ArmLauncherModel: ObservableObject {
 
     /// 作业槽：手机作业（JobSession.isPhoneJob）进手机槽，一局进游戏槽；主槽在跑时起的删除 / 搬家（sideKinds，入口已按 gameJobHeld 判过）
     ///   进按款作业槽，各一条（side 带它的号）；其余进主槽
-    enum Slot: Equatable { case main, phone, game, side(UUID) }
+    enum Slot: Equatable { case main, phone, game, play(UUID), side(UUID) }
     private func job(_ slot: Slot) -> JobSession? {
         switch slot {
         case .main: return session; case .phone: return phoneSession; case .game: return playSession
+        case .play(let id): return playJobs.first { $0.id == id }?.session
         case .side(let id): return sideJobs.first { $0.id == id }?.session
         }
     }
     private func setJob(_ slot: Slot, _ value: JobSession?) {
         switch slot {
         case .main: session = value; case .phone: phoneSession = value; case .game: playSession = value
+        case .play(let id):
+            guard let i = playJobs.firstIndex(where: { $0.id == id }) else { return }
+            if let value { playJobs[i].session = value }
+            else {
+                playJobs.remove(at: i)
+                if activePlayID == id { activePlayID = nil }
+            }
         case .side(let id):   // 只动这一条：别的按款作业、主槽的出包照旧
             guard let i = sideJobs.firstIndex(where: { $0.id == id }) else { return }
             if let value { sideJobs[i].session = value } else { sideJobs.remove(at: i) }
@@ -1957,10 +2027,18 @@ public final class S2ArmLauncherModel: ObservableObject {
 
     func start(_ fresh: JobSession, _ body: @escaping @MainActor (EventSink) async throws -> String?) {
         let slot: Slot
-        if fresh.isPhoneJob { slot = .phone } else if fresh.kind == .play { slot = .game }
-        else if mainBusy, Self.sideKinds.contains(fresh.kind) { let side = SideJob(session: fresh); sideJobs.append(side); slot = .side(side.id) }
-        else { slot = .main }
-        setJob(slot, fresh)
+        let playID: UUID?
+        if fresh.isPhoneJob { slot = .phone; playID = nil }
+        else if fresh.kind == .play {
+            let pid = UUID()
+            playJobs.append(PlayJob(id: pid, playerID: currentPlayerID, playerName: Self.launchPlayer()?.name, session: fresh))
+            activePlayID = pid
+            playHidden = false
+            slot = .play(pid); playID = pid
+        }
+        else if mainBusy, Self.sideKinds.contains(fresh.kind) { let side = SideJob(session: fresh); sideJobs.append(side); slot = .side(side.id); playID = nil }
+        else { slot = .main; playID = nil }
+        if playID == nil { setJob(slot, fresh) }
         if Self.phoneKinds.contains(fresh.kind) { phoneResult = nil }
         if fresh.isPhoneJob { pushChoice = nil }   // 上一次「还没选」的失败页换成这一单了
         let sink = EventSink { [weak self] event in self?.ingest(event, slot: slot) }
@@ -1980,7 +2058,12 @@ public final class S2ArmLauncherModel: ObservableObject {
                 if Self.bundleIncomplete(error) { self?.offerFullDownload(message: error.localizedDescription) }
             }
         }
-        switch slot { case .main: work = task; case .phone: phoneWork = task; case .game: playWork = task; case .side(let id): sideWork[id] = task }
+        switch slot {
+        case .main: work = task; case .phone: phoneWork = task
+        case .play(let pid): playTasks[pid] = task
+        case .game: if let pid = playJobs.first?.id { playTasks[pid] = task }
+        case .side(let id): sideWork[id] = task
+        }
     }
 
     func ingest(_ event: EngineEvent, slot: Slot = .main) {
@@ -1993,16 +2076,20 @@ public final class S2ArmLauncherModel: ObservableObject {
             if event.ev == "stage", session.stages.last != stage { session.stages.append(stage) }
             if session.kind == .play, event.fields["stageKey"] as? String == "game_running" {   // 后端固定机读名（build.py begin key），不认中文阶段名
                 if let id = session.gameID { home.recordPlay(id) }
-                controllerGameStarted = true
+                if case .play(let pid) = slot { playGameStartedIDs.insert(pid) }
                 controller.gameDidStart()
             }
         }
         // 地址空间不够这款（宿主黄行 → 作业层 notice addr_short，pack/jobs/build.py addr_short_watch）：Mac 宿主没有确认页，游戏照常跑，
         //   这里在游戏窗口之上弹一条不阻塞的提示条（文案同 iPhone 那页），玩家对着卡住的画面能知道是设备地址空间不够。每局一次
-        if session.kind == .play, event.ev == "notice", (event.code ?? event.fields["code"] as? String) == "addr_short", !addrShortNoticed {
+        let addrPid: UUID? = if case .play(let pid) = slot { pid } else { nil }
+        let alreadyNoticed = addrPid.map { playAddrShortNoticed.contains($0) } ?? addrShortNoticed
+        if session.kind == .play, event.ev == "notice", (event.code ?? event.fields["code"] as? String) == "addr_short", !alreadyNoticed {
+            if let addrPid { playAddrShortNoticed.insert(addrPid) }
             addrShortNoticed = true
-            AddrShortBanner.show(title: BackendText.launcherText("play.addrShort.title", language: playLanguage),
-                                 body: BackendText.launcherText("play.addrShort.body", language: playLanguage))
+            let lang = addrPid.flatMap { playLanguages[$0] } ?? playLanguage
+            AddrShortBanner.show(title: BackendText.launcherText("play.addrShort.title", language: lang),
+                                 body: BackendText.launcherText("play.addrShort.body", language: lang))
         }
         session.progress.ingest(event)
         if !event.message.isEmpty {
@@ -2042,11 +2129,24 @@ public final class S2ArmLauncherModel: ObservableObject {
         if session.isPhoneJob { lastPhoneSession = session; dynamicFinished(state) }
         // 出包 / 推完 / 装完：game.json 的产物记录和设备记录才会变，建议更新和总控台再读一次（开关关着不读）
         if phoneOverview != nil, session.isPhoneJob || [.export, .prepare].contains(session.kind) { refreshUpdateHints(); refreshPhoneOverview() }
-        switch slot { case .main: work = nil; case .phone: phoneWork = nil; case .game: running = nil; playWork = nil; case .side(let id): sideWork[id] = nil }
+        switch slot {
+        case .main: work = nil; case .phone: phoneWork = nil
+        case .play(let pid):
+            playRuns[pid] = nil; playTasks[pid] = nil; playAddrShortNoticed.remove(pid); playLanguages[pid] = nil
+        case .game:
+            if let firstID = playJobs.first?.id { playRuns[firstID] = nil; playTasks[firstID] = nil }
+        case .side(let id): sideWork[id] = nil
+        }
         defer { pumpPhone() }   // 手机槽空了 / 主槽或游戏槽这单不再占着那款：起排着的手机作业
-        if session.kind == .play, controllerGameStarted {
-            controllerGameStarted = false
-            controller.gameDidExit()
+        if session.kind == .play {
+            if case .play(let pid) = slot {
+                if playGameStartedIDs.remove(pid) != nil, playGameStartedIDs.isEmpty {
+                    controller.gameDidExit()
+                }
+            } else if !playGameStartedIDs.isEmpty {
+                playGameStartedIDs.removeAll()
+                controller.gameDidExit()
+            }
         }
         // 放密钥、添加游戏、欢迎页上的下载：结果留在原页（弹窗 / 欢迎页那一行），不换到日志页（11-08 维护者）；环境页发起的下载成了也直接回来
         if isInline(session) || (state == .completed && Self.repairKinds.contains(session.kind)) {
@@ -2159,11 +2259,19 @@ public final class S2ArmLauncherModel: ObservableObject {
         else { work?.cancel() }
     }
 
-    /// 停这一局（一局页面的「停止」）：请作业层关掉游戏，结局从事件来
-    func stopPlay() {
-        guard var s = playSession, s.phase == .running else { return }
-        s.phase = .stopping; playSession = s
-        if let running { provider.control(running, .stop) } else { playWork?.cancel() }
+    /// 停一局（默认停当前展示的那一局）：请作业层关掉游戏，结局从事件来
+    func stopPlay(_ id: UUID? = nil) {
+        let targetID = id ?? activePlayJob?.id
+        guard let targetID, let i = playJobs.firstIndex(where: { $0.id == targetID }),
+              playJobs[i].session.phase == .running else { return }
+        playJobs[i].session.phase = .stopping
+        if let run = playRuns[targetID] { provider.control(run, .stop) } else { playTasks[targetID]?.cancel() }
+    }
+
+    func stopAllPlays() {
+        for job in playJobs where job.session.phase == .running {
+            stopPlay(job.id)
+        }
     }
 
     /// 回库：只有作业结束了才能关掉作业页。
@@ -2171,15 +2279,20 @@ public final class S2ArmLauncherModel: ObservableObject {
     func goToLibrary() {
         exportFor = nil; viewingResult = nil; showEnvironment = false; welcomeHome = false; welcomeGameID = nil
         if let phone = phoneSession, phone.kind == .installUpdate { if isFinished(phone) { phoneSession = nil } else { phoneHidden = true } }
-        if let play = playSession { if isFinished(play) { playSession = nil } else { playHidden = true } }   // 一局同主槽：结束了就清、没结束就收起
+        playJobs.removeAll { isFinished($0.session) }
+        playHidden = !playJobs.isEmpty
+        activePlayID = nil
         guard let current = session else { return }
         if isFinished(current) { session = nil } else { sessionHidden = true }
     }
 
     func backToLibrary() {
         if viewingResult != nil { viewingResult = nil; return }
-        if let play = playSession, !playHidden {   // 最上面是一局的页面：只关它（结束了才关），下面的出包会话不动
-            if isFinished(play) { playSession = nil }
+        if let play = activePlayJob, !playHidden {   // 最上面是一局的页面：只关它（结束了才关），下面的出包会话和其它后台局不动
+            if isFinished(play.session) {
+                playJobs.removeAll { $0.id == play.id }
+                activePlayID = nil
+            }
             return
         }
         sessionHidden = false

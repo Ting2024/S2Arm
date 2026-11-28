@@ -233,21 +233,33 @@ final class SettingsProviderTests: XCTestCase {
 }
 
 final class PlayServiceTests: XCTestCase {
-    func testPlaySubmitsLaunchWithFrozenChoicesStopCancelsAndOnlyOneRuns() throws {
+    func testPlaySubmitsLaunchWithFrozenChoicesAllowsDiffGamesAndUsersBlocksSamePair() throws {
         let box = try Sandbox(); defer { box.remove() }
         let runner = FakeRunner()
         runner.script = { _ in ([eventLine("stage", message: "验证运行文件"), eventLine("stage", message: "游戏运行中")], 0, true) }
         let play = PlayService(client: client(box, runner))
         var stages: [String] = []
-        let done = expectation(description: "finish")
-        var outcome: JobOutcome?
-        try play.play(gameId: "0100A", uiLanguage: "en",
-                      onEvent: { if $0.type == "stage" { stages.append($0.message) } },
-                      onFinish: { outcome = $0; done.fulfill() })
+        let done1 = expectation(description: "finish1")
+        let done2 = expectation(description: "finish2")
+        let done3 = expectation(description: "finish3")
+        var outcome1: JobOutcome?
+        var outcome2: JobOutcome?
+        var outcome3: JobOutcome?
+        let h1 = try play.play(gameId: "0100A", uiLanguage: "en",
+                               onEvent: { if $0.type == "stage" { stages.append($0.message) } },
+                               onFinish: { outcome1 = $0; done1.fulfill() })
+        XCTAssertThrowsError(try play.play(gameId: "0100A")) {
+            XCTAssertEqual(($0 as? JobClientError)?.message, "同一游戏和用户已有一局在运行，请先停止。")
+        }
+        let h2 = try play.play(gameId: "0100B", uiLanguage: "zh-Hans",
+                               onFinish: { outcome2 = $0; done2.fulfill() })
+        let h3 = try play.play(gameId: "0100A",
+                               arguments: ["player": ["user": "00000000000000000000000000000002", "name": "P2", "folder": "SaveData-P2"]],
+                               onFinish: { outcome3 = $0; done3.fulfill() })
         XCTAssertTrue(play.isRunning)
-        XCTAssertThrowsError(try play.play(gameId: "0100B")) { XCTAssertEqual(($0 as? JobClientError)?.message, "已有一局在运行，请先停止。") }
+        XCTAssertEqual(play.active.count, 3)
         let req = try XCTUnwrap(runner.starts.first?.request)
-        XCTAssertEqual(runner.starts.count, 1)
+        XCTAssertEqual(runner.starts.count, 3)
         XCTAssertEqual(req["operation"] as? String, "launch")
         XCTAssertEqual(req["gameId"] as? String, "0100A")
         XCTAssertNil(req["gameLanguage"])   // 游戏语言 / 主机模式不走请求字段：启动设置存 launch.json、作业层 launch_env 转
@@ -255,11 +267,18 @@ final class PlayServiceTests: XCTestCase {
         XCTAssertEqual(req["uiLanguage"] as? String, "en")
         XCTAssertNil(req["S2A_SAVE_DIR"])
         testQueue.sync {}   // 先把已吐的阶段事件收完再停
-        play.stop()
-        wait(for: [done], timeout: 5)
+        play.stop(taskId: h1.id)
+        wait(for: [done1], timeout: 5)
         testQueue.sync {}
         XCTAssertEqual(stages, ["验证运行文件", "游戏运行中"])
-        XCTAssertEqual(outcome?.state, .cancelled)
+        XCTAssertEqual(outcome1?.state, .cancelled)
+        XCTAssertTrue(play.isRunning)
+        XCTAssertEqual(Set(play.active.map(\.id)), Set([h2.id, h3.id]))
+        play.stopAll()
+        wait(for: [done2, done3], timeout: 5)
+        testQueue.sync {}
+        XCTAssertEqual(outcome2?.state, .cancelled)
+        XCTAssertEqual(outcome3?.state, .cancelled)
         XCTAssertFalse(play.isRunning)
     }
 

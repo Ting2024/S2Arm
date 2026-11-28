@@ -185,3 +185,125 @@ class HeapLearned(unittest.TestCase):
             os.utime(p, (now - 3600, now - 3600))
             self.assertFalse(build.heap_learned_now(env, "0100abcd00000000", now - 5), "上一局留下的旧记录不算")
             self.assertFalse(build.heap_learned_now({}, "0100abcd00000000", 0), "没有文档根")
+
+
+class MultiLaunchTests(JobCase):
+    """多开规则：不同游戏可同时开；同游戏不同用户可多开并隔离运行目录；同游戏同用户互斥（11-28）。"""
+
+    def _prepare_game(self, gid="0100ABCD00000000", name="Test Multi"):
+        import json
+        import layout
+        from core import atomic
+        game_dir = layout.path(self.c, gid)
+        (game_dir / "game.json").write_text(json.dumps({"id": gid, "name": name}))
+        (game_dir / "SaveData").mkdir(parents=True, exist_ok=True)
+        (game_dir / "SaveData" / "slot.sav").write_bytes(b"p1")
+        (game_dir / "SaveData-P2").mkdir(parents=True, exist_ok=True)
+        (game_dir / "SaveData-P2" / "slot.sav").write_bytes(b"p2")
+        (game_dir / "saves").mkdir(parents=True, exist_ok=True)
+        (game_dir / "saves" / "ryu.dat").write_bytes(b"ryu")
+        (game_dir / "shader-cache" / "shaders").mkdir(parents=True, exist_ok=True)
+        (game_dir / "shader-cache" / "shaders" / "s.bin").write_bytes(b"sh")
+        (game_dir / "playtime.json").write_text('{"seconds": 10}\n')
+        runtime = layout.image_mac(self.c, gid)
+        runtime.mkdir(parents=True, exist_ok=True)
+        (runtime / "manifest.json").write_text(json.dumps({
+            "gameId": gid,
+            "memoryRequirementsVersion": 2,
+            "nros": [],
+        }))
+        host = self.root / "fake-host.sh"
+        host.write_text("#!/bin/sh\nexit 0\n")
+        host.chmod(0o755)
+        existing = []
+        cat_path = self.c.library / "catalog.json"
+        if cat_path.exists():
+            existing = [g for g in json.loads(cat_path.read_text()).get("games", []) if g["id"] != gid]
+        existing.append(dict(id=gid, name=name))
+        atomic(cat_path, dict(schema=1, games=existing))
+        return gid, game_dir, host
+
+    def test_diff_game_and_diff_user_allowed_same_pair_blocked(self):
+        import threading
+        from pathlib import Path
+        import build, host_update, onerom
+        from core import Context, Failure
+        gid_a, dir_a, host = self._prepare_game("0100ABCD00000000", "Game A")
+        gid_b, dir_b, _ = self._prepare_game("0100DCBA00000000", "Game B")
+        entered_primary = threading.Event()
+        release_primary = threading.Event()
+        captured = {}
+        results = {}
+        errors = []
+        with patch.object(host_update, "choose", return_value=("h1", False)), \
+             patch.object(host_update, "host_exe", return_value=host), \
+             patch.object(onerom, "during", side_effect=lambda c, g, fn: (captured.setdefault("onerom", True), fn())):
+            def run_job(tag, gid, req, on_run):
+                try:
+                    c = Context(self.request | dict(req, gameId=gid, taskId=tag))
+                    with patch.object(c, "run", side_effect=on_run):
+                        results[tag] = build.launch(c)
+                except BaseException as e:
+                    errors.append((tag, e))
+
+            def primary_run(argv, log, env, cwd=None, **kw):
+                captured["primary_env"] = dict(env)
+                captured["primary_cwd"] = str(cwd)
+                entered_primary.set()
+                assert release_primary.wait(timeout=5)
+
+            def p2_save_run(argv, log, env, cwd=None, **kw):
+                captured["p2_env"] = dict(env)
+                captured["p2_cwd"] = str(cwd)
+                self.assertEqual(list(Path(env["S2A_RYU_DATA"]).iterdir()), [],
+                                 "副用户 saves 必须是全新的空目录，不能克隆 P1 正在写的 saves")
+
+            def game_b_run(argv, log, env, cwd=None, **kw):
+                captured["b_env"] = dict(env)
+
+            t1 = threading.Thread(target=run_job, args=("task-1", gid_a, {"operation": "launch"}, primary_run))
+            t1.start()
+            ok = entered_primary.wait(timeout=5)
+            if not ok:
+                release_primary.set()
+                t1.join(timeout=2)
+                self.fail(f"primary launch failed before run: {errors}")
+
+            # 1) 同游戏 + 同用户（默认 first）：必须被拒
+            c_dup = Context(self.request | dict(operation="launch", gameId=gid_a, taskId="task-dup"))
+            with self.assertRaises(Failure) as dup_err:
+                build.launch(c_dup)
+            self.assertEqual(dup_err.exception.code, "library_busy")
+            self.assertIn("同一游戏和用户已有一局在运行", str(dup_err.exception))
+
+            # 2) 同游戏 + 不同用户（P2）：允许启动，保留 P2 真实 SaveData，隔离 saves/docs/shader-cache/playtime 且剥离 S2A_LOCAL_PLAYERS
+            t2 = threading.Thread(target=run_job, args=(
+                "task-2", gid_a,
+                {"operation": "launch",
+                 "player": {"user": "0" * 31 + "2", "name": "P2", "folder": "SaveData-P2"},
+                 "localPlayers": '[{"user":"first","name":"P1","folder":"SaveData"}]'},
+                p2_save_run,
+            ))
+            t2.start()
+            t2.join(timeout=5)
+
+            # 3) 不同游戏（Game B）+ 同用户（默认 first）：允许同时运行
+            t3 = threading.Thread(target=run_job, args=("task-3", gid_b, {"operation": "launch"}, game_b_run))
+            t3.start()
+            t3.join(timeout=5)
+
+            release_primary.set()
+            t1.join(timeout=5)
+
+        self.assertEqual(errors, [])
+        self.assertTrue(captured.get("onerom"))
+        p_env, p2_env, b_env = captured["primary_env"], captured["p2_env"], captured["b_env"]
+        self.assertEqual(p_env["S2A_SAVE_FOLDER"], str(dir_a / "SaveData"))
+        self.assertEqual(p2_env["S2A_SAVE_FOLDER"], str(dir_a / "SaveData-P2"))
+        self.assertNotIn("S2A_LOCAL_PLAYERS", p2_env)
+        self.assertNotEqual(p2_env["S2A_RYU_DATA"], p_env["S2A_RYU_DATA"])
+        self.assertNotEqual(p2_env["S2A_DOCS"], p_env["S2A_DOCS"])
+        self.assertEqual(p2_env["S2A_DOCS"], captured["p2_cwd"])
+        self.assertNotEqual(p2_env["NXGAL_SHADER_CACHE_DIR"], p_env["NXGAL_SHADER_CACHE_DIR"])
+        self.assertNotEqual(p2_env["S2A_PLAYTIME"], p_env["S2A_PLAYTIME"])
+        self.assertEqual(b_env["S2A_SAVE_FOLDER"], str(dir_b / "SaveData"))

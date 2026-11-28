@@ -31,7 +31,7 @@ class SGradeTests(unittest.TestCase):
         self.t = Path(tempfile.mkdtemp())
         self.events = []
         self.c = types.SimpleNamespace(private=self.t, emit=lambda k, text, **_: self.events.append(text), begin=lambda *a, **k: None,
-                                       lock=lambda name: contextlib.nullcontext(), idle=lambda name: contextlib.nullcontext(self.free),
+                                       lock=lambda name, **k: contextlib.nullcontext(), idle=lambda name, **k: contextlib.nullcontext(self.free),
                                        catalog=lambda: {"games": [{"id": g, "name": n} for g, n in self.games]})
         self.games = []
         self.free = True   # execution 锁是不是没人用（c.idle）
@@ -197,7 +197,7 @@ class SGradeTests(unittest.TestCase):
     def test_launch_refused_while_this_game_upgrading(self):
         # 开始游戏：这款的 S 级锁拿不到（正在升级）→ sgrade_upgrading，起局前什么都不做；锁名按款，别的款拿的是自己的锁
         c = types.SimpleNamespace(r={"gameId": "0100A"}, lock=lambda name, **k: contextlib.nullcontext(), library=self.t,
-                                  idle=lambda name: contextlib.nullcontext(name != sgrade.game_lock("0100A")),
+                                  idle=lambda name, **k: contextlib.nullcontext(name != sgrade.game_lock("0100A")),
                                   game=lambda: (_ for _ in ()).throw(AssertionError("被拒前不该往下走")))
         holder = self.t / ("." + sgrade.game_lock("0100A") + ".lock.holder")
         holder.write_text(json.dumps(dict(taskId="u", operation="sgradeUpgradeGame")))

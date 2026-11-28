@@ -220,8 +220,11 @@ import S2ArmAppleAdapter
             model.deleteGame(g); return .ok()
         case ("POST", "/launch"):
             guard let g = game() else { return .bad("没有这个 gameId") }
-            // 开局判据同界面（canPlay）：出别的款时照样能开；在玩 / 出这款 / 全库动作在跑 / 在同步 iCloud 存档时回 409
-            if !model.canPlay(g.id) { return busy() ?? .bad("正在同步 iCloud 存档：等它结束再来", code: 409) }
+            // 开局判据同界面（canPlay）：出别的款时照样能开；同款同用户 / 出这款 / 全库独占 / 同步 iCloud 存档时回 409
+            if !model.canPlay(g.id) {
+                if model.playHoldsCurrentPlayer(g.id) { return .bad("同一游戏和用户已有一局在运行，请先停止。", code: 409) }
+                return busy() ?? .bad("正在同步 iCloud 存档：等它结束再来", code: 409)
+            }
             model.play(g, uiLanguage: nil)
             if let e = model.actionError(for: g.id) { return .bad(e) }
             return .ok()
@@ -230,7 +233,7 @@ import S2ArmAppleAdapter
             guard let id = str("taskId") else { return .bad("缺 taskId") }
             guard model.busy else { return .bad("没有在跑的作业") }
             if model.phoneBusy, model.phoneSession?.taskID == id { model.stopPhone(); return .ok() }   // 手机槽的作业
-            if model.playBusy, model.playSession?.taskID == id { model.stopPlay(); return .ok() }   // 游戏槽的一局
+            if let play = model.activePlayJobs.first(where: { $0.session.taskID == id }) { model.stopPlay(play.id); return .ok() }   // 游戏槽的一局（多开按 taskId 精确停）
             guard model.mainBusy, let current = model.session?.taskID, current == id else {
                 return .bad("这个 taskId 不是正在跑的作业（正在跑：\(model.busySession?.taskID ?? "还没拿到任务号")）", code: 409)
             }
@@ -410,7 +413,12 @@ import S2ArmAppleAdapter
         }
         let session: Any = m.session.map(describe) ?? NSNull()
         let phoneSession: Any = m.phoneSession.map(describe) ?? NSNull()   // 手机槽（装机等，可与出包同时跑）
-        let playSession: Any = m.playSession.map(describe) ?? NSNull()     // 游戏槽（一局，可与出别的款同时跑）
+        let playSession: Any = (m.activePlayJob?.session ?? m.playSession).map(describe) ?? NSNull()     // 游戏槽（当前聚焦的一局，向后兼容）
+        let playSessions: [[String: Any]] = m.activePlayJobs.map { job in
+            var item = describe(job.session)
+            item["playerId"] = job.playerID
+            return item
+        }                // 全部正在运行的多开实例（含 playerId）
         return [
             "frontend": "S2Arm × NX2Apple",
             "selection": "library", "selectedGame": m.selectedID ?? NSNull(),
@@ -428,11 +436,11 @@ import S2ArmAppleAdapter
             "fontsDir": NSNull(), "library": m.provider.client.environment.library,
             "games": m.games.map(Self.gameJSON),
             "session": session, "busy": m.busy, "libraryLoading": m.loading, "phoneSession": phoneSession, "mainBusy": m.mainBusy, "phoneBusy": m.phoneBusy,
-            "playSession": playSession, "playBusy": m.playBusy,
+            "playSession": playSession, "playSessions": playSessions, "playBusy": m.playBusy,
             "phoneQueue": m.phoneQueue.map { $0.gameID ?? "" },
             "tasks": ControlJournal.tasks(privateRoot: privateRoot), "queue": [String](),
             // 在跑的作业层任务号（同旧前端 Store.executionTask），s2armctl next 据此判「本游戏正在运行」：在玩报那一局，否则报主槽的作业
-            "executionTask": (m.playBusy ? m.playSession : m.mainBusy ? m.session : nil)?.taskID.map { $0 as Any } ?? NSNull(),
+            "executionTask": (m.activePlayJobs.first?.session ?? (m.mainBusy ? m.session : nil))?.taskID.map { $0 as Any } ?? NSNull(),
             "notice": NSNull(),
             "error": (m.actionError ?? (m.libraryError == LibraryProvider.noLibraryMessage ? nil : m.libraryError) ?? m.environmentError ?? m.installError ?? m.aiControlError).map { $0 as Any } ?? NSNull(),
             "installReadiness": rd,

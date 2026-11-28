@@ -11,6 +11,7 @@ import SaveSync
 struct PlayerToolbarButton: View {
     /// 显式传入：按钮放在标题栏里（UnifiedTitlebar 另起的视图树），环境对象传不进去，用 @EnvironmentObject 起 App 当场崩（11-11 实机发现）
     @ObservedObject var loc: Localizer
+    var onPlayerChange: (() -> Void)? = nil
     @State private var show = false
     @State private var players: [LocalPlayer] = []
     @State private var current = ""
@@ -107,5 +108,5 @@ struct PlayerToolbarButton: View {
     }
     private func start(_ mode: Editing, _ initial: String) { editing = mode; text = initial; error = nil }
     private func finish() { editing = .none; text = ""; error = nil }
-    private func reload() { players = store.all; current = store.current.uid }
+    private func reload() { players = store.all; current = store.current.uid; onPlayerChange?() }
 }

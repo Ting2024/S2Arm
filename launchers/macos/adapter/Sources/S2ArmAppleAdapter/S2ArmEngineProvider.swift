@@ -302,8 +302,7 @@ public final class S2ArmEngineProvider: EngineProvider {
     public func control(_ game: RunningGame, _ cmd: ControlCommand) {
         switch cmd {
         case .stop:
-            guard play.current?.id == game.taskId else { return }   // 不是这一局（已结束 / 别的局）不动
-            play.stop()
+            play.stop(taskId: game.taskId)
         }
     }
 

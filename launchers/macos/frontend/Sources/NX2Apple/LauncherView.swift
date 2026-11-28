@@ -81,8 +81,8 @@ struct LauncherView: View {
                 BatchExportView(model: model, covers: covers, install: { model.openExportSheet($0) }, freeSpace: { spaceFor = $0 }, uiLanguage: uiLanguage)
             } else if let result = model.viewingResult, let run = result.export {
                 ExportSessionView(model: model, covers: covers, session: result, run: run, install: { model.openExportSheet($0) }, freeSpace: { spaceFor = $0 }, uiLanguage: uiLanguage)
-            } else if let play = model.playSession, !model.playHidden {   // 一局（游戏槽）：盖在出包等主槽作业页上面，收起或关掉后露出下面那页
-                PlaySessionView(model: model, covers: covers, session: play, uiLanguage: uiLanguage)
+            } else if let play = model.activePlayJob, !model.playHidden {   // 一局（游戏槽）：盖在出包等主槽作业页上面，收起或关掉后露出下面那页
+                PlaySessionView(model: model, covers: covers, session: play.session, playID: play.id, uiLanguage: uiLanguage)
             } else if let session = model.session, let run = session.export, !model.sessionHidden {
                 ExportSessionView(model: model, covers: covers, session: session, run: run, install: { model.openExportSheet($0) }, freeSpace: { spaceFor = $0 }, uiLanguage: uiLanguage)
             } else if let session = model.session, session.export == nil, !model.sessionHidden, !model.isInline(session) {
@@ -405,7 +405,7 @@ struct LauncherView: View {
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.3), value: model.dynamicDone)
                         .controllerID("top.library")
                     }
-                    PlayerToolbarButton(loc: loc)   // 标题栏另起视图树，显式传入本地化对象。
+                    PlayerToolbarButton(loc: loc, onPlayerChange: { model.syncCurrentPlayer() })   // 标题栏另起视图树，显式传入本地化对象。
                     ControllerToolbarButton(controller: model.controller, show: $showController,
                                             lang: loc.lang.code)
                     messagesButton
@@ -686,12 +686,16 @@ struct LauncherView: View {
             }.controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact, shape: .capsule)).controllerID("top.currentTask")
                 .accessibilityLabel(loc.t("home.currentTask") + " · " + session.name)
         }
-        // 收起的一局：回到它的页面（写游戏名，和主槽那颗「当前任务」分得清）
-        if let play = model.playSession, model.playHidden {
-            Button { model.playHidden = false } label: {
-                Label(play.name, systemImage: "gamecontroller").lineLimit(1)
-            }.controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact, shape: .capsule)).controllerID("top.playTask")
-                .accessibilityLabel(loc.t("home.currentTask") + " · " + play.name)
+        // 后台各局（支持不同游戏或同游戏不同用户同时运行）：同游戏多局带玩家名区分
+        let backgroundPlays = model.playJobs.filter { model.playHidden || $0.id != model.activePlayJob?.id }
+        ForEach(backgroundPlays) { play in
+            let sameGame = model.playJobs.filter { $0.session.gameID == play.session.gameID }
+            let suffix = sameGame.count > 1 ? " · " + (play.playerName ?? loc.t("s2arm.players.first")) : ""
+            Button { model.activePlayID = play.id; model.playHidden = false } label: {
+                Label(play.session.name + suffix, systemImage: "gamecontroller").lineLimit(1)
+            }.controllerButtonStyle(LauncherSecondaryButtonStyle(size: .compact, shape: .capsule))
+                .controllerID(play.id == backgroundPlays.first?.id ? "top.playTask" : "top.playTask.\(play.id.uuidString)")
+                .accessibilityLabel(loc.t("home.currentTask") + " · " + play.session.name + suffix)
         }
         // 收起的、或被主槽整页（出包进度等）/ 一局的页面压着的「更新 iPhone 上的 S2Arm」：回到它的进度页
         if let phone = model.phoneSession, phone.wholePage,

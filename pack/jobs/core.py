@@ -783,12 +783,12 @@ class Context:
             raise library_lock_failure(busy.holder, "另一个任务正在使用游戏库，请稍后重试。", detail) from None  # 非玩家句
 
     @contextlib.contextmanager
-    def idle(self, name="execution"):
+    def idle(self, name="execution", *, shared=False):
         """「库里没任务在用这把锁才顺手做、否则这次不做」的活（清残留、改文件夹名）：拿得到 yield True（照样记占锁者），拿不到不等、yield False。
         和 lock 同一把锁、同一个旁挂文件；不查取消：被取消的任务收尾也要能用"""
         with contextlib.ExitStack() as stack:
             try:
-                stack.enter_context(filelock.held(self.library / ("." + name + ".lock"), holder=self.lock_holder()))
+                stack.enter_context(filelock.held(self.library / ("." + name + ".lock"), holder=self.lock_holder(), shared=shared))
             except filelock.Busy:
                 yield False
                 return

@@ -3,6 +3,7 @@
 import Foundation
 import AppKit
 import XCTest
+import SaveSync
 @testable import NX2AppleUI
 import S2ArmAppleAdapter
 
@@ -202,14 +203,27 @@ import S2ArmAppleAdapter
         }
     }
 
-    func testOnePlayAtATimeAndCloudSync() {
+    func testMultiPlayRulesDifferentGameAndDifferentPlayerOnly() throws {
+        let suiteName = "PlaySlotTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        model.syncCurrentPlayer(defaults)
         model.playSession = JobSession(kind: .play, gameID: a.id, name: a.name)
-        XCTAssertFalse(model.canPlay(b.id), "游戏槽一次一局")
-        XCTAssertFalse(model.canPlay(a.id))
+        XCTAssertTrue(model.canPlay(b.id), "不同游戏即使同一用户也可同时开")
+        XCTAssertFalse(model.canPlay(a.id), "同游戏同用户不能多开")
+
+        let store = S2ArmLauncherModel.playerStore(defaults: defaults)
+        try store.add("Player Two")
+        let p2 = try XCTUnwrap(store.all.last)
+        store.select(p2.uid)
+        model.syncCurrentPlayer(defaults)
+        XCTAssertTrue(model.canPlay(a.id), "同游戏切换成不同用户即可多开")
+
         XCTAssertTrue(model.busy); XCTAssertFalse(model.mainBusy); XCTAssertTrue(model.playBusy)
         model.playSession = nil
         model.cloudSyncing = true
-        XCTAssertFalse(model.canPlay(a.id), "在同步 iCloud 存档：不开局")
+        XCTAssertFalse(model.canPlay(b.id), "在同步 iCloud 存档：不开局")
     }
 
     func testPlayingAllowsExportOfOtherGameOnly() {
@@ -275,6 +289,30 @@ import S2ArmAppleAdapter
         model.stop()
         XCTAssertEqual(model.session?.phase, .stopping)
     }
+
+    func testMultiPlayTracksAndStopsEachInstanceIndependently() async throws {
+        model.play(a, uiLanguage: nil)
+        for _ in 0..<300 where model.playJobs(for: a.id).isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let first = try XCTUnwrap(model.playJobs(for: a.id).first)
+
+        model.play(b, uiLanguage: nil)
+        for _ in 0..<300 where model.playJobs(for: b.id).isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let second = try XCTUnwrap(model.playJobs(for: b.id).first)
+
+        XCTAssertEqual(model.activePlayJobs.count, 2)
+        XCTAssertTrue(model.playHolds(a.id))
+        XCTAssertTrue(model.playHolds(b.id))
+        XCTAssertFalse(model.canPlay(a.id), "A 在当前用户下已运行，同款同用户不能再开")
+        XCTAssertFalse(model.canPlay(b.id), "B 在当前用户下已运行，同款同用户不能再开")
+
+        model.stopPlay(first.id)
+        XCTAssertEqual(model.playJobs.first(where: { $0.id == first.id })?.session.phase, .stopping)
+        XCTAssertEqual(model.playJobs.first(where: { $0.id == second.id })?.session.phase, .running)
+
+        runner.endLaunch()
+        for _ in 0..<300 where model.playBusy { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(model.playBusy)
+    }
 }
 
 /// 假作业执行器：launch 先发一条「游戏运行中」阶段事件、扣住结局（endLaunch 放出）；hold 里的作业先发一条阶段事件、扣住结局（releaseHeld 放出）；
@@ -282,7 +320,7 @@ import S2ArmAppleAdapter
 private final class PlaySlotRunner: JobProcessRunner {
     final class Handle: JobProcessHandle { func terminate() {} }
     private let lock = NSLock()
-    private var held: (() -> Void)?
+    private var held: [() -> Void] = []
     private var heldOther: [() -> Void] = []
     private var closed = false
     private var seen: [String] = []
@@ -298,7 +336,7 @@ private final class PlaySlotRunner: JobProcessRunner {
     /// 用例收尾：之后再起的作业不读请求文件（目录要删了），当场按空结果结束
     func close() { lock.withLock { closed = true } }
 
-    func endLaunch() { let f = lock.withLock { () -> (() -> Void)? in let f = held; held = nil; return f }; f?() }
+    func endLaunch() { let fs = lock.withLock { () -> [() -> Void] in let fs = held; held = []; return fs }; fs.forEach { $0() } }
 
     func start(executable: URL, arguments: [String], environment: [String: String],
                onLine: @escaping (Data) -> Void, onStderr: @escaping (Data) -> Void, onExit: @escaping (Int32) -> Void) throws -> JobProcessHandle {
@@ -323,7 +361,7 @@ private final class PlaySlotRunner: JobProcessRunner {
                 line(["schema": 1, "taskId": task, "type": "stage", "state": "running", "stage": "游戏运行中", "message": "游戏运行中"])
             }
             lock.withLock {
-                held = { DispatchQueue.main.async { line(["schema": 1, "taskId": task, "type": "result", "state": "completed", "result": [:], "message": ""]); onExit(0); self.done() } }
+                held.append { DispatchQueue.main.async { line(["schema": 1, "taskId": task, "type": "result", "state": "completed", "result": [:], "message": ""]); onExit(0); self.done() } }
             }
         } else {
             DispatchQueue.main.async { line(["schema": 1, "taskId": task, "type": "result", "state": "completed", "result": ["crashed": []], "message": ""]); onExit(0); self.done() }

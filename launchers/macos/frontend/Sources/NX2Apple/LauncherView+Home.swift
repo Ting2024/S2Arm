@@ -348,8 +348,10 @@ extension LauncherView {
     // 主按钮在这款开不了局 / 主槽有作业时变成「回到当前任务」：在玩（游戏槽）回那一局，否则回主槽的作业（出包 / 导入…）；
     //   出包在跑时别的款照样「开始游戏」（游戏槽并行），玩着时没出过 Mac 版的款照样「准备」（出包页）。手机作业在顶栏胶囊里看，不占主按钮
     private func homeReturnSlot(_ game: GameSummary) -> S2ArmLauncherModel.Slot? {
+        if let running = model.playJobs(for: game.id).first(where: { $0.playerID == model.currentPlayerID }) {
+            return .play(running.id)
+        }
         if game.playable, model.canPlay(game.id) { return nil }
-        if model.playBusy, game.playable || model.playHolds(game.id) { return .game }
         if model.mainBusy { return .main }
         return model.sideJobs.first { $0.session.phase == .running || $0.session.phase == .stopping }.map { .side($0.id) }   // 主槽出完、别的款还在搬：那一行在页顶
     }
@@ -389,7 +391,16 @@ extension LauncherView {
     func homePrimary(_ game: GameSummary) {
         if model.sgradeUpgrading(game.id) { return }   // 升级中不能开这款
         switch homeReturnSlot(game) {
-        case .game?: model.playHidden = false; return
+        case .play(let pid)?:
+            model.activePlayID = pid
+            model.playHidden = false
+            return
+        case .game?:
+            if let match = model.playJobs(for: game.id).first ?? model.activePlayJobs.first {
+                model.activePlayID = match.id
+            }
+            model.playHidden = false
+            return
         case .main?, .phone?:
             model.sessionHidden = false
             if model.batchRunning { model.batchShown = true }
