@@ -23,6 +23,7 @@
 //   运行时按名字取（同 runtime/src/lifecycle.c 取 s2a_sesmark_clear_home）：输入工作台 launchers/macos/Tests/input_test.m 把本文件编进去但不链原生核，取不到就不登记
 __attribute__((constructor)) static void cheats_register_host(void) { void (*f)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "s2a_cheats_host_enable"); if (f) f(); }
 #include "ns2_controller.h"
+#include "pad_claim.h"
 #include "hid_pad.h"
 #include "rumble_session.h"
 #include "pad_activity.h"
@@ -1451,12 +1452,67 @@ static gen1_unit *gen1_unit_for(const char *key, const char *left, const char *r
     }
     return u;
 }
+static void gc_pad_claim_key(GCController *c, NSArray<GCController *> *all, char out[128]) {
+    out[0] = '\0';
+    if ([c respondsToSelector:NSSelectorFromString(@"identifier")]) {
+        id v = [c valueForKey:@"identifier"];
+        if (v) s2a_pad_claim_normalize([v description].UTF8String, out, 128);
+        if (out[0]) return;
+    }
+    if ([c respondsToSelector:NSSelectorFromString(@"deviceHash")]) {
+        id v = [c valueForKey:@"deviceHash"];
+        if (v) s2a_pad_claim_normalize([v description].UTF8String, out, 128);
+        if (out[0]) return;
+    }
+    char base[96];
+    s2a_pad_claim_normalize((c.vendorName ?: c.productCategory ?: @"pad").UTF8String, base, sizeof(base));
+    if (!base[0]) snprintf(base, sizeof(base), "pad");
+    int ordinal = 0;
+    for (GCController *other in all) {
+        if (other == c) break;
+        char obase[96];
+        s2a_pad_claim_normalize((other.vendorName ?: other.productCategory ?: @"pad").UTF8String, obase, sizeof(obase));
+        if (!obase[0]) snprintf(obase, sizeof(obase), "pad");
+        if (strcmp(base, obase) == 0) ordinal++;
+    }
+    snprintf(out, 128, "%s-%d", base, ordinal);
+}
+static void gen1_pad_claim_key(const char *id, char out[128]) {
+    char clean[112];
+    s2a_pad_claim_normalize(id, clean, sizeof(clean));
+    if (clean[0]) snprintf(out, 128, "gen1-%s", clean);
+    else out[0] = '\0';
+}
+static char g_slot_claim_key[S2A_MAX_PADS][128];
+static char g_slot_claim_pair[S2A_MAX_PADS][128];
+static BOOL g_ns2_relay_claimed;
+static BOOL ns2_relay_claim(void) {
+    if (g_ns2_relay_claimed) return YES;
+    if (s2a_pad_claim_acquire("ns2-relay")) {
+        g_ns2_relay_claimed = YES;
+        return YES;
+    }
+    static BOOL logged_busy;
+    if (!logged_busy) {
+        logged_busy = YES;
+        fprintf(stderr, "[Mac NS2] Switch 2 手柄中继通道已被另一个游戏进程占用，跳过连接\n");
+    }
+    return NO;
+}
+static int claim_list_has(const char list[][128], int count, const char *key) {
+    if (!key || !key[0]) return 0;
+    for (int i = 0; i < count; i++) if (strcmp(list[i], key) == 0) return 1;
+    return 0;
+}
+
 static void sample_input(void) {
     int32_t kbd_sticks[4] = {0}; uint32_t kbd_buttons = 0;
     uint32_t slot_buttons[S2A_MAX_PADS] = {0};
     int32_t slot_sticks[S2A_MAX_PADS][4] = {{0}};
     BOOL primary_chord = NO, primary_available = NO;
-    GCExtendedGamepad *active = pads_live() ? active_pad(GCController.controllers) : nil;
+    NSMutableArray<GCController *> *owned_pads = [NSMutableArray array];
+    for (int i = 0; i < S2A_MAX_PADS; i++) if (pad_owner[i]) [owned_pads addObject:pad_owner[i]];
+    GCExtendedGamepad *active = pads_live() ? active_pad(owned_pads) : nil;
     // 玩家 1 的体感 / 震动跟着占槽 0 的那只系统手柄（上一拍的槽位表）；槽 0 不是系统手柄时照旧用最近有输入的那只（#520 E）
     GCExtendedGamepad *lead = pads_live() && pad_owner[0].extendedGamepad ? pad_owner[0].extendedGamepad : active;
     sample_motion(lead);
@@ -1517,6 +1573,8 @@ static void sample_input(void) {
     if (gen1_split != gen1_split_was) { gen1_split_was = gen1_split; s2a_joycon_pad_set_enabled(gen1_split); }
     ns2_state gen1_state[S2A_GEN1_UNITS] = {{0}};
     const char *live_key[S2A_LIVE_MAX] = {0};
+    char live_claim[S2A_LIVE_MAX][128] = {{0}};
+    char live_claim_pair[S2A_LIVE_MAX][128] = {{0}};
     if (gen1_split) {
         s2a_joycon_info jc[16]; int njc = s2a_joycon_list(jc, 16);
         BOOL taken[16] = {NO}, used[S2A_GEN1_UNITS] = {NO};
@@ -1531,6 +1589,9 @@ static void sample_input(void) {
                 int li = -1, ri = -1;
                 for (int i = 0; i < njc; i++) if (!taken[i]) { if (!strcmp(jc[i].id, left)) li = i; if (!strcmp(jc[i].id, bar + 1)) ri = i; }
                 if (li < 0 || ri < 0) continue;   // 少了一只：剩下那只下面当单只
+                char lk[128], rk[128];
+                gen1_pad_claim_key(left, lk); gen1_pad_claim_key(bar + 1, rk);
+                if (!s2a_pad_claim_is_available(lk) || !s2a_pad_claim_is_available(rk)) continue;
                 gen1_unit *u = gen1_unit_for(es[e].name, left, bar + 1, used);
                 if (!u) continue;
                 taken[li] = taken[ri] = YES;
@@ -1538,12 +1599,17 @@ static void sample_input(void) {
                 int lok = s2a_joycon_pad_raw_id(left, lraw), rok = s2a_joycon_pad_raw_id(bar + 1, rraw);
                 s2a_joycon1_pair_decode(lok ? lraw : NULL, rok ? rraw : NULL, &b, st);
                 gen1_state[u - g_gen1] = (ns2_state){.buttons = b, .lx = st[0], .ly = st[1], .rx = st[2], .ry = st[3]};
+                snprintf(live_claim[n], 128, "%s", lk);
+                snprintf(live_claim_pair[n], 128, "%s", rk);
                 live_ids[n] = u; live_pads[n] = nil; live_ctrls[n] = nil; live_ble[n] = S2A_PAD_ORDER_GEN1_PAIR; live_key[n] = u->key; n++;
             }
         }
         for (int i = 0; i < njc && n < S2A_LIVE_MAX; i++) {
             uint32_t b; int32_t st[4]; int sides;
             if (taken[i] || s2a_pad_order_rank(&g_order, S2A_PAD_ORDER_GEN1, jc[i].id, 0) == S2A_PAD_ORDER_UNLISTED || !s2a_joycon_pad_read_id(jc[i].id, &b, st, &sides, NULL)) continue;
+            char sk[128];
+            gen1_pad_claim_key(jc[i].id, sk);
+            if (!s2a_pad_claim_is_available(sk)) continue;
             gen1_unit *u = gen1_unit_for(jc[i].id, jc[i].id, NULL, used);
             if (!u) continue;
             // 原始方向还是横握（#520，同 Joy-Con 2，照它占的那一格的样式）：单只本侧 / 一对样式 → 原样（竖握布局，游戏按握法自己转），SL / SR 另给扩展位；扮 Pro → 横握视角
@@ -1557,10 +1623,14 @@ static void sample_input(void) {
                 if (sides & S2A_JC1_SIDE_SR) u->side_keys |= left ? 1u << 25 : 1u << 27;
             }
             gen1_state[u - g_gen1] = (ns2_state){.buttons = b, .lx = st[0], .ly = st[1], .rx = st[2], .ry = st[3]};
+            snprintf(live_claim[n], 128, "%s", sk);
             live_ids[n] = u; live_pads[n] = nil; live_ctrls[n] = nil; live_ble[n] = S2A_PAD_ORDER_GEN1; live_key[n] = u->key; n++;
         }
     }
-    for (GCController *c in GCController.controllers) {
+    NSArray<GCController *> *gcAll = GCController.controllers;
+    static NSMutableSet<NSString *> *logged_busy_gc;
+    if (!logged_busy_gc) logged_busy_gc = [NSMutableSet set];
+    for (GCController *c in gcAll) {
         GCExtendedGamepad *p = c.extendedGamepad;
         if (!p && !pad_has_profile_buttons(c)) continue;   // 只有通用物理描述的手柄也进槽位（sample_profile_state）
         // 同一只 NS2 手柄也出现在系统手柄列表里：通道那一路已经读了，这里不再占一位玩家
@@ -1569,7 +1639,19 @@ static void sample_input(void) {
             if (noted != c) { noted = c; fprintf(stderr, "[s2a] 系统手柄「%s」是 NS2 手柄，已由 S2Arm 连接读取，不另占玩家位\n", c.productCategory.UTF8String ?: "?"); }
             continue;
         }
+        char ck[128];
+        gc_pad_claim_key(c, gcAll, ck);
+        if (!s2a_pad_claim_is_available(ck)) {
+            NSString *ks = @(ck);
+            if (![logged_busy_gc containsObject:ks]) {
+                [logged_busy_gc addObject:ks];
+                fprintf(stderr, "[s2a] 系统手柄「%s」(%s) 已被另一个游戏进程占用，跳过\n", c.vendorName.UTF8String ?: c.productCategory.UTF8String ?: "?", ck);
+            }
+            continue;
+        }
+        [logged_busy_gc removeObject:@(ck)];
         if (n >= S2A_LIVE_MAX) break;
+        snprintf(live_claim[n], 128, "%s", ck);
         live_ids[n] = (__bridge const void *)c; live_pads[n] = p; live_ctrls[n] = c; live_ble[n] = -1; n++;
     }
     // 兜底手柄（macos/hid_pad.m，#934）：GameController 认不出的 HID 手柄，排在系统手柄后面；占不占位按 s2a_hidg_route（hid_generic.h）：
@@ -1600,11 +1682,13 @@ static void sample_input(void) {
         // 排位、稳定排序、去掉没分配的（同原机断开：系统手柄 S2Arm 断不了蓝牙，游戏不读它）与 iOS 共用 pad.c；一代按设备照 live_key 认
         int m = s2a_pad_order_arrange(&g_order, n, live_ble, group, live_key, keep, kept_rank);
         const void *ids[S2A_LIVE_MAX]; GCExtendedGamepad *pads[S2A_LIVE_MAX]; GCController *ctrls[S2A_LIVE_MAX]; int bles[S2A_LIVE_MAX]; const char *keys2[S2A_LIVE_MAX]; const s2a_hid_pad *hids[S2A_LIVE_MAX];
+        char claims[S2A_LIVE_MAX][128]; char claim_pairs[S2A_LIVE_MAX][128];
         for (int k = 0; k < m; k++) {
             int j = keep[k];
             ids[k] = live_ids[j]; pads[k] = live_pads[j]; ctrls[k] = live_ctrls[j]; bles[k] = live_ble[j]; keys2[k] = live_key[j]; hids[k] = live_hid[j]; live_rank[k] = kept_rank[k];
+            snprintf(claims[k], 128, "%s", live_claim[j]); snprintf(claim_pairs[k], 128, "%s", live_claim_pair[j]);
         }
-        for (int k = 0; k < m; k++) { live_ids[k] = ids[k]; live_pads[k] = pads[k]; live_ctrls[k] = ctrls[k]; live_ble[k] = bles[k]; live_key[k] = keys2[k]; live_hid[k] = hids[k]; }
+        for (int k = 0; k < m; k++) { live_ids[k] = ids[k]; live_pads[k] = pads[k]; live_ctrls[k] = ctrls[k]; live_ble[k] = bles[k]; live_key[k] = keys2[k]; live_hid[k] = hids[k]; snprintf(live_claim[k], 128, "%s", claims[k]); snprintf(live_claim_pair[k], 128, "%s", claim_pairs[k]); }
         for (int k = m; k < n; k++) live_ctrls[k] = nil;
         n = m;
     }
@@ -1627,6 +1711,48 @@ static void sample_input(void) {
     // pad_id 别的线程不加锁就读（服务层按槽位读体感 / 鼠标 / 样式，s2a_pad_read_motion_slot 等）：新表先算在 next_id，算完逐格写回——
     //   改前先整表清空再填，读的一方撞上清空的那一瞬就当这格没手柄，玩家 2 起的体感被整份丢掉重来（实机：两人各拿一只 Joy-Con，玩家 2 放平校准一直不过）
     const void *next_id[S2A_MAX_PADS] = {0};
+    char next_claim[S2A_MAX_PADS][128] = {{0}};
+    char next_claim_pair[S2A_MAX_PADS][128] = {{0}};
+    for (int j = 0; j < n; j++) {
+        int s = slot_of[j];
+        if (s >= 0 && s < S2A_MAX_PADS) {
+            snprintf(next_claim[s], 128, "%s", live_claim[j]);
+            snprintf(next_claim_pair[s], 128, "%s", live_claim_pair[j]);
+        }
+    }
+    for (int s = 0; s < S2A_MAX_PADS; s++) {
+        if (g_slot_claim_key[s][0] && !claim_list_has(next_claim, S2A_MAX_PADS, g_slot_claim_key[s]) && !claim_list_has(next_claim_pair, S2A_MAX_PADS, g_slot_claim_key[s]))
+            s2a_pad_claim_release(g_slot_claim_key[s]);
+        if (g_slot_claim_pair[s][0] && !claim_list_has(next_claim, S2A_MAX_PADS, g_slot_claim_pair[s]) && !claim_list_has(next_claim_pair, S2A_MAX_PADS, g_slot_claim_pair[s]))
+            s2a_pad_claim_release(g_slot_claim_pair[s]);
+    }
+    BOOL dropped_slot = NO;
+    for (int s = 0; s < S2A_MAX_PADS; s++) {
+        BOOL had_a = next_claim[s][0] && (claim_list_has((const char (*)[128])g_slot_claim_key, S2A_MAX_PADS, next_claim[s]) || claim_list_has((const char (*)[128])g_slot_claim_pair, S2A_MAX_PADS, next_claim[s]));
+        BOOL ok = YES;
+        if (next_claim[s][0] && !had_a) {
+            ok = s2a_pad_claim_acquire(next_claim[s]) != 0;
+        }
+        BOOL had_b = next_claim_pair[s][0] && (claim_list_has((const char (*)[128])g_slot_claim_key, S2A_MAX_PADS, next_claim_pair[s]) || claim_list_has((const char (*)[128])g_slot_claim_pair, S2A_MAX_PADS, next_claim_pair[s]));
+        if (ok && next_claim_pair[s][0] && !had_b) {
+            if (!s2a_pad_claim_acquire(next_claim_pair[s])) {
+                if (!had_a) s2a_pad_claim_release(next_claim[s]);
+                ok = NO;
+            }
+        }
+        if (!ok) {
+            next_claim[s][0] = '\0'; next_claim_pair[s][0] = '\0';
+            dropped_slot = YES;
+        }
+    }
+    memcpy(g_slot_claim_key, next_claim, sizeof(g_slot_claim_key));
+    memcpy(g_slot_claim_pair, next_claim_pair, sizeof(g_slot_claim_pair));
+    if (dropped_slot) {
+        for (int j = 0; j < n; j++) {
+            int s = slot_of[j];
+            if (s >= 0 && s < S2A_MAX_PADS && live_claim[j][0] && !g_slot_claim_key[s][0]) slot_of[j] = -1;
+        }
+    }
     for (int i = 0; i < S2A_MAX_PADS; i++) { pad_owner[i] = nil; pad_slot_owner[i] = nil; }
     for (int j = 0; j < n; j++) {
         int s = slot_of[j];
@@ -1663,6 +1789,10 @@ static void sample_input(void) {
         }
     }
     for (int i = 0; i < S2A_MAX_PADS; i++) if (pad_id[i] != next_id[i]) pad_id[i] = next_id[i];
+    if (dropped_slot) {
+        live = 1;
+        for (int s = 0; s < S2A_MAX_PADS; s++) if (next_id[s]) live = s + 1;
+    }
     s2a_mac_player_sheet_sample(sheet_buttons);
     int ns2_style[NS2_RELAY_PLAYERS] = {0};   // 玩家 2 起的单只 Joy-Con 照它占的那一格的样式整形（下一拍读时用；没占格 = 转横握）
     for (int i = 0; i < S2A_MAX_PADS; i++) for (int p = 0; p < NS2_RELAY_PLAYERS; p++) if (pad_id[i] == &ns2_slot_id[p]) ns2_style[p] = atomic_load(&g_slot_style[i]);
@@ -2172,7 +2302,7 @@ void s2a_mic_notice(int reason) {
     const char *relay = getenv("S2A_NS2_SOCKET");
     BOOL relayMode = relay && *relay;
     // 开局时 S2Arm 可能还没开连接程序（玩家开局后才连手柄）：通道文件出现才去连，接上前不提示（ns2_controller.c s2a_mac_ns2_relay_due）
-    if (self.ns2ReconnectPending && s2a_mac_ns2_relay_due(controller, relay)) s2a_mac_ns2_connect();
+    if (self.ns2ReconnectPending && s2a_mac_ns2_relay_due(controller, relay) && (!relayMode || ns2_relay_claim())) s2a_mac_ns2_connect();
     if (self.ns2ReconnectPending && (controller == NS2_STATUS_ERROR || controller == NS2_STATUS_DISCONNECTED)) {
         if (relayMode) {
             // 只在本局真连上过 Switch 2 手柄、之后断开时提示一次（接回后复位）；
@@ -2182,7 +2312,7 @@ void s2a_mic_notice(int reason) {
                 self.ns2RelayWasReady = NO;
             }
             // S2Arm may be starting a fresh helper; keep trying the stable relay socket.
-            s2a_mac_ns2_connect();
+            if (ns2_relay_claim()) s2a_mac_ns2_connect();
         } else {
             // A standalone direct connection gets one manual scan window.
             self.ns2ReconnectPending = NO;
@@ -2211,7 +2341,7 @@ void s2a_mic_notice(int reason) {
     atomic_store(&g_front_shutting_down, 1);
     display_focus_publish_ex(NO, NO);
     set_mouse_capture(NO); focused = NO; input_mute_refresh(); s2a_pad_set_active(0); reset_input();
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_mac_ns2_detach(); s2a_host_shutdown("Mac 窗口关闭"); });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ s2a_mac_ns2_detach(); s2a_pad_claim_release_all(); s2a_host_shutdown("Mac 窗口关闭"); });
 }
 // 菜单栏「切换游戏」：先留标记（S2A_RETURN_MARKER，开局作业给的路径），再走关窗同一条收尾（等存档写完）；作业见到标记，启动器回到游戏库并切到前台。
 //   不二次确认，同菜单栏「退出」。标记写不了也照样退出（只是启动器停在这局的结果页）
@@ -2508,13 +2638,15 @@ void s2a_front_run(void (*guest_main)(void)) {
             (launcherAutoConnect && !strcmp(launcherAutoConnect, "1"));
         if (shouldAutoConnect) {
             delegate.ns2ReconnectPending = YES;
-            fprintf(stderr, "[Mac NS2] Connecting to the S2Arm controller relay\n");
-            s2a_mac_ns2_connect();
+            if (!(relaySocket && *relaySocket) || ns2_relay_claim()) {
+                fprintf(stderr, "[Mac NS2] Connecting to the S2Arm controller relay\n");
+                s2a_mac_ns2_connect();
+            }
         }
         [app run];
         s2a_pad_set_active(0);
         display_focus_publish_ex(NO, NO);
-        set_mouse_capture(NO); focused = NO; input_mute_refresh(); reset_input(); s2a_mac_ns2_detach(); front_layer_detach();
+        set_mouse_capture(NO); focused = NO; input_mute_refresh(); reset_input(); s2a_mac_ns2_detach(); s2a_pad_claim_release_all(); front_layer_detach();
     }
 }
 // GPU 卡住暂停（11-13；graphics/nvn/host_adapt.m s2a_gpu_stuck 经 dlsym 调，Metal 完成回调线程）：连续 3 帧各过 3 秒。冻游戏线程（不再往 GPU 送新活，已交的跑完），

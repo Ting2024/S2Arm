@@ -12,6 +12,7 @@
 #import <GameController/GameController.h>
 #define S2A_XBOX_GIP_IOKIT 1
 #include "hid_pad.h"
+#include "pad_claim.h"
 #include "imu_burst.h"
 #include "xbox_gip_relay.h"
 #include <pthread.h>
@@ -64,7 +65,7 @@ int s2a_is_xbox_gip(int vid, int pid) { return s2a_xbox_gip_is_device(vid, pid);
 int s2a_gip_ack(const uint8_t *r, size_t n, uint8_t ack[13]) { return s2a_xbox_gip_build_ack(r, n, ack); }
 int s2a_gip_parse(const uint8_t *r, size_t n, uint32_t *buttons, int16_t ax[4]) { return s2a_xbox_gip_parse_report(r, n, buttons, ax); }
 
-typedef struct { IOHIDDeviceRef dev; uint32_t buttons, hat; int16_t ax[4]; char name[96];
+typedef struct { IOHIDDeviceRef dev; uint32_t buttons, hat; int16_t ax[4]; char name[96]; char claim_key[128];
     int pro, vid, gc_hint, joined, is_xbox, xbox_relay; uint8_t relay_slot; uint64_t entry, attach_us; s2a_hidg g;   // pro：走 Switch Pro 协议那一支；g：通用手柄的状态（hid_generic.h）；joined：通用手柄按过键；is_xbox：走 Xbox GIP 协议；xbox_relay：由 S2Arm 启动器中继
     int full; uint8_t cnt, rep[64]; s2a_pro_cal cl, cr;
     int betop_axes, betop_sticks_logged; int16_t betop_sticks[4]; uint64_t betop_sticks_us;
@@ -230,6 +231,27 @@ static void pro_subcmd_later(hp_dev *d, IOHIDDeviceRef dev, uint8_t cmd, const u
         CFRelease(dev);
     });
 }
+static void hid_pad_claim_key(IOHIDDeviceRef dev, char out[128]) {
+    out[0] = '\0';
+    NSString *serial = (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDSerialNumberKey));
+    if ([serial isKindOfClass:NSString.class] && serial.length) {
+        s2a_pad_claim_normalize(serial.UTF8String, out, 128);
+        if (out[0]) return;
+    }
+    NSNumber *loc = (__bridge id)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDLocationIDKey));
+    if ([loc isKindOfClass:NSNumber.class]) {
+        snprintf(out, 128, "loc-%llx", loc.unsignedLongLongValue);
+        return;
+    }
+    io_service_t srv = IOHIDDeviceGetService(dev);
+    uint64_t regID = 0;
+    if (srv && IORegistryEntryGetRegistryEntryID(srv, &regID) == KERN_SUCCESS && regID) {
+        snprintf(out, 128, "reg-%llx", regID);
+        return;
+    }
+    snprintf(out, 128, "hid-pad");
+}
+
 static void attach(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) {
     (void)ctx; (void)r; (void)sender;
     CFStringRef pn = IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDProductKey));
@@ -253,12 +275,24 @@ static void attach(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) {
     // IOHIDManager 按每条匹配条件各给一次、每次是新的 IOHIDDeviceRef：按 I/O Registry 条目认同一只（同参考实现），不变成两个玩家
     uint64_t entry = 0; IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(dev), &entry);
     int gc_hint = [GCController supportsHIDDevice:dev];   // 每只只问一次（调用不便宜）
+    char claim_key[128];
+    hid_pad_claim_key(dev, claim_key);
     pthread_mutex_lock(&g_mu);
     hp_dev *d = NULL;
     for (int i = 0; i < S2A_HID_PAD_MAX; i++) if (g_dev[i].dev && (g_dev[i].dev == dev || (entry && g_dev[i].entry == entry))) { pthread_mutex_unlock(&g_mu); return; }
+    if (!s2a_pad_claim_acquire(claim_key)) {
+        pthread_mutex_unlock(&g_mu);
+        fprintf(stderr, "[输入] HID 手柄 (%s) 已被另一个游戏进程占用，跳过\n", claim_key);
+        return;
+    }
     for (int i = 0; i < S2A_HID_PAD_MAX && !d; i++) if (!g_dev[i].dev && !g_dev[i].is_xbox) d = &g_dev[i];
-    if (!d) { pthread_mutex_unlock(&g_mu); fprintf(stderr, "[输入] 兜底手柄：已满 %d 只，%s 不接\n", S2A_HID_PAD_MAX, name); return; }
-    memset(d, 0, sizeof *d); d->dev = dev; snprintf(d->name, sizeof d->name, "%s", name);
+    if (!d) {
+        s2a_pad_claim_release(claim_key);
+        pthread_mutex_unlock(&g_mu);
+        fprintf(stderr, "[输入] 兜底手柄：已满 %d 只，%s 不接\n", S2A_HID_PAD_MAX, name);
+        return;
+    }
+    memset(d, 0, sizeof *d); d->dev = dev; snprintf(d->name, sizeof d->name, "%s", name); snprintf(d->claim_key, sizeof d->claim_key, "%s", claim_key);
     d->betop_axes = betop_axes; d->pro = pro; d->vid = vid; d->gc_hint = gc_hint; d->entry = entry; d->attach_us = hp_now_us();
     if (!pro) {
         const char *map = getenv("S2A_HID_MAP"); if (!map) map = getenv("DM_HID_MAP");   // 也认参考实现的变量名
@@ -294,6 +328,7 @@ static void detach(void *ctx, IOReturn r, void *sender, IOHIDDeviceRef dev) {
     for (int i = 0; i < S2A_HID_PAD_MAX; i++) if (g_dev[i].dev == dev) {
         fprintf(stderr, "[输入] 兜底手柄：断开 %s\n", g_dev[i].name);
         IOHIDDeviceRegisterInputValueCallback(dev, NULL, NULL);
+        if (g_dev[i].claim_key[0]) s2a_pad_claim_release(g_dev[i].claim_key);
         memset(&g_dev[i], 0, sizeof g_dev[i]);
     }
     pthread_mutex_unlock(&g_mu);
@@ -750,11 +785,17 @@ void s2a_mac_hid_pad_start(void) {
     //   避免切游戏释放 USB 时被后台浏览器（Chromium XboxDataFetcherMac）抢占；否则回退为宿主直接通过 IOKit 打开 USB。
     const char *xbox_relay = getenv("S2A_XBOX_GIP_SOCKET");
     if (xbox_relay && xbox_relay[0]) {
+        if (!s2a_pad_claim_acquire("xbox-gip-relay")) {
+            fprintf(stderr, "[输入] Xbox GIP 中继通道已被另一个游戏进程占用，跳过连接\n");
+            return;
+        }
         char *dup = strdup(xbox_relay);
         if (dup) {
             pthread_t th;
             if (pthread_create(&th, NULL, s2a_xbox_relay_client_thread, dup) == 0) pthread_detach(th);
-            else free(dup);
+            else { free(dup); s2a_pad_claim_release("xbox-gip-relay"); }
+        } else {
+            s2a_pad_claim_release("xbox-gip-relay");
         }
         return;
     }
